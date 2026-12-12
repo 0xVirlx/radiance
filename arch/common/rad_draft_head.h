@@ -17,18 +17,24 @@
 
 namespace rad { namespace arch {
 
-/* Declares the name map of the 2-bit draft head `head` (the checkpoint lm_head `lm` under its own
+/* mtp_draft_head_codes: the same name map, answering the stored codes' dtype (RAD_U2, RAD_U4, ...; 0
+ * when the model holds no such weight), for a head that also takes a 4-bit copy.
+ *
+ * Declares the name map of the 2-bit draft head `head` (the checkpoint lm_head `lm` under its own
  * name, quantised by a recipe to u2 codes with an f16 scale and u8 zero per group of 128) and
  * returns whether the model holds it at two bits. If not (no such recipe), draft rounds read the
  * full head.
  *
  * Called once by the plugin, before it declares the head's buffers; the block infers the answer
  * from whether those buffers exist. */
-inline bool mtp_draft_head_q2(RadBuilder* b, const char* head, const char* lm) {
-    if (!head || !lm) return false;
-    if (map_copy(b, head, lm) < 0) return false;
+inline uint32_t mtp_draft_head_codes(RadBuilder* b, const char* head, const char* lm) {
+    if (!head || !lm) return 0;
+    if (map_copy(b, head, lm) < 0) return 0;
     RadEncoding e{};
-    return weight_enc(b, head, &e) && e.n_planes > 0 && e.plane[0].dtype == RAD_U2;
+    return weight_enc(b, head, &e) && e.n_planes > 0 ? e.plane[0].dtype : 0;
+}
+inline bool mtp_draft_head_q2(RadBuilder* b, const char* head, const char* lm) {
+    return mtp_draft_head_codes(b, head, lm) == RAD_U2;
 }
 
 /* ================================================================== DraftTopK */
@@ -189,6 +195,7 @@ struct DraftHeadQ2 {
     rad_weight w_dhs     = 0;
     bool       head_i8   = false;
     bool       head_bf16 = false;
+    bool       head_u4   = false;   /* u4 codes on the same grid: gemm_nt_q at w4a8_asym */
     rad_op     op_dquant  = 0;
     rad_op     op_dlogits = 0;
     rad_op     op_drerank = 0;
@@ -196,12 +203,16 @@ struct DraftHeadQ2 {
 
     /* Declare the draft head weight views (caller has already called map_copy for `dhn`).
      *   - allow_i8_bf16: also accept symmetric i8[1x128] or plain bf16 encodings (DFlash2).
-     *   - verify_u2:     strictly verify unrotated U2 + F16 scale + U8 zero per 128 (MTP-Q). */
+     *   - verify_u2:     strictly verify unrotated U2 + F16 scale + U8 zero per 128 (MTP-Q).
+     *   - allow_u4:      with verify_u2, also accept U4 codes on that grid (the Gemma 4 assistant):
+     *                    w4a8_asym reads the same int8 activation and group sums as w2a8. */
     int declare_weights(RadBuilder* b, const char* dhn, const char* scale_name,
                         int64_t hrows, int64_t K, int shard, RadWeightGroup grp,
-                        bool allow_i8_bf16 = false, bool verify_u2 = false) {
+                        bool allow_i8_bf16 = false, bool verify_u2 = false,
+                        bool allow_u4 = false) {
         head_i8 = false;
         head_bf16 = false;
+        head_u4 = false;
         if (allow_i8_bf16) {
             RadEncoding dhe{};
             const bool head_known = weight_enc(b, dhn, &dhe);
@@ -231,13 +242,17 @@ struct DraftHeadQ2 {
         if (verify_u2) {
             RadEncoding enc{}, expected = rad_enc_affine(RAD_U2, RAD_F16, 1, W2_GROUP);
             rad_enc_add_plane(&expected, "zero", RAD_U8, 1, W2_GROUP);
-            if (!weight_enc(b, dhn, &enc) || !rad_enc_equal(&enc, &expected)) {
-                std::fprintf(stderr, "radiance: %s requires unrotated U2 codes with an F16 scale "
-                                     "and U8 zero per group of 128\n", dhn);
+            RadEncoding expected4 = rad_enc_affine(RAD_U4, RAD_F16, 1, W2_GROUP);
+            rad_enc_add_plane(&expected4, "zero", RAD_U8, 1, W2_GROUP);
+            const bool known = weight_enc(b, dhn, &enc);
+            head_u4 = allow_u4 && known && rad_enc_equal(&enc, &expected4);
+            if (!known || (!head_u4 && !rad_enc_equal(&enc, &expected))) {
+                std::fprintf(stderr, "radiance: %s requires unrotated U2%s codes with an F16 scale "
+                                     "and U8 zero per group of 128\n", dhn, allow_u4 ? " or U4" : "");
                 return RAD_E_DTYPE;
             }
         }
-        w_dh  = decl_view(b, dhn, nullptr, "codes", RAD_U2, { hrows, K },
+        w_dh  = decl_view(b, dhn, nullptr, "codes", head_u4 ? RAD_U4 : RAD_U2, { hrows, K },
                           RAD_ACCESS_PER_TOKEN, shard, grp);
         w_dhs = decl_view(b, scale_name, dhn, "scale,zero", RAD_F16, { hrows, K },
                           RAD_ACCESS_PER_TOKEN, shard, grp);
@@ -268,8 +283,8 @@ struct DraftHeadQ2 {
             : head_i8
             ? decl_gemm_q(b, max_m, hrows, g.n_embd, W2_GROUP, "w8a8", w_dh, w_dhs,
                           { dq, ds }, dlog)
-            : decl_gemm_q(b, max_m, hrows, g.n_embd, W2_GROUP, "w2a8", w_dh, w_dhs,
-                          { dq, ds, dsum }, dlog);
+            : decl_gemm_q(b, max_m, hrows, g.n_embd, W2_GROUP, head_u4 ? "w4a8_asym" : "w2a8",
+                          w_dh, w_dhs, { dq, ds, dsum }, dlog);
         return (op_dlogits && (head_bf16 || w_thead || op_dquant)) ? RAD_OK : RAD_E_INVAL;
     }
 

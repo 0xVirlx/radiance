@@ -7274,13 +7274,13 @@ TEST(gemma4_probe_names_the_heads_operating_depth) {
  * takes a top-8 shortlist, and rescores the 8 against the exact head (logit_rerank). The proposal
  * is the shortlist's column 0, written past the sampler; the head's logits_gemm is not declared. */
 namespace {
-RadEncoding gemma4_u2_head() {
-    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+RadEncoding gemma4_u2_head(uint32_t codes = RAD_U2) {
+    RadEncoding u2 = rad_enc_affine(codes, RAD_F16, 1, 128);
     rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
     return u2;
 }
 
-void check_gemma4_q2_head(RadBuilder& b, StepFn step) {
+void check_gemma4_q2_head(RadBuilder& b, StepFn step, const char* gemm_dtype = "w2a8") {
     CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_SERIAL);
     REQUIRE(b.drafter.proposal != 0);
     CHECK_EQ(b.drafter.proposal_pitch, 8);
@@ -7296,7 +7296,7 @@ void check_gemma4_q2_head(RadBuilder& b, StepFn step) {
     CHECK_EQ(count_op(b, "logits_gemm"), 1);      /* the trunk's only */
     const RecOp* q = nullptr;
     for (const auto& o : b.ops)
-        if (o.op == "gemm_nt_q" && param(&o, "dtype") && param(&o, "dtype")->sval == "w2a8") q = &o;
+        if (o.op == "gemm_nt_q" && param(&o, "dtype") && param(&o, "dtype")->sval == gemm_dtype) q = &o;
     REQUIRE(q != nullptr);
     CHECK_EQ(pint(q, "N"), 262144); CHECK_EQ(pint(q, "K"), 1024);
     const RecOp* tk = find_op(b, "row_topk");
@@ -7335,6 +7335,19 @@ TEST(gemma4_assistant_with_a_2bit_head_proposes_a_reranked_shortlist) {
     RadModelMeta meta = gemma4_draft_meta();
     declare_ok_spec(gemma4_bf16::declare, b, meta, 3);
     check_gemma4_q2_head(b, gemma4_bf16::step);
+}
+
+/* The same head at four bits (`codes=u4 zero=u8 group=128 scale=f16`): gemm_nt_q at w4a8_asym, which
+ * reads the same int8 activation and group sums as w2a8 at twice the weight bytes, for a shortlist
+ * closer to the exact head's. */
+TEST(gemma4_assistant_with_a_4bit_draft_head_reads_it_at_w4a8_asym) {
+    RadBuilder b;
+    b.encs = { { "mtp.draft_head", gemma4_u2_head(RAD_U4) },
+               { "mtp.output.", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
+    RadModelMeta meta = gemma4_draft_meta();
+    declare_ok_spec(gemma4_bf16::declare, b, meta, 3);
+    check_gemma4_q2_head(b, gemma4_bf16::step, "w4a8_asym");
+    CHECK_EQ(find_w(b, "mtp.draft_head.weight")->d.dtype, (uint32_t)RAD_U4);
 }
 
 /* The 2-bit head is whole on one rank: its shortlist bypasses the sampler's cross-rank merge, so

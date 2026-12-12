@@ -168,9 +168,10 @@ struct Gemma4HeadT {
     rad_op op_hsrc = 0, op_hcopy = 0, op_embed = 0, op_embed_ar = 0, op_ecopy = 0, op_norm = 0,
            op_logits = 0, op_cap = 0;
 
-    /* The 2-bit draft head: a recipe's u2 copy of the head's own table (`mtp.draft_head.weight`
+    /* The low-bit draft head: a recipe's u2 or u4 copy of the head's own table (`mtp.draft_head.weight`
      * <- draft.model.embed_tokens.weight). A draft round reads it through quant_act_i8 + gemm_nt_q
-     * at w2a8 (a quarter of the int8 table's bytes), keeps a top-kTopR shortlist, and rescores the
+     * at w2a8 or w4a8_asym (a quarter or half of the int8 table's bytes; 4 bits keeps the shortlist
+     * closer to the exact head's on flat distributions such as prose), keeps a top-kTopR shortlist, and rescores the
      * shortlist against the exact table (logit_rerank), as Qwen4's MTP head does
      * (rad_block_mtp_hc.h, kDraftTopR: 8 recovered 99.63 % agreement there). The proposal is
      * column 0 of `b_didx`, written past the sampler; the head's logits_gemm is not declared.
@@ -460,10 +461,11 @@ struct Gemma4HeadT {
         /* The name map is declared whatever the answer, so rad-convert sees the weight a recipe
          * rule can quantise. Whole on one rank only: its shortlist bypasses the sampler's
          * cross-rank merge, so at more ranks a draft reads the full table as before. */
-        const bool have_q2 = mtp_draft_head_q2(b, nm.f("mtp.draft_head.weight"),
-                                               nm.ckpt("draft.model.embed_tokens.weight"));
+        const uint32_t dh_codes = mtp_draft_head_codes(b, nm.f("mtp.draft_head.weight"),
+                                                       nm.ckpt("draft.model.embed_tokens.weight"));
+        const bool have_q2 = dh_codes == RAD_U2 || dh_codes == RAD_U4;
         if (have_q2 && g.world > 1)
-            rad_note(b, "the assistant's 2-bit draft head is whole on one rank; at %d ranks its "
+            rad_note(b, "the assistant's low-bit draft head is whole on one rank; at %d ranks its "
                         "drafts read mtp.output.weight instead", g.world);
         q2 = have_q2 && g.world == 1;
         if (q2) {
@@ -484,7 +486,7 @@ struct Gemma4HeadT {
             RAD_ARCH_TRY(dhead.declare_weights(b, nm.f("mtp.draft_head.weight"),
                                                nm.f("mtp.draft_head.scale"), g.n_vocab_all, n,
                                                RAD_SHARD_NONE, grp_layer((int)(base + n_l)),
-                                               false, true));
+                                               false, true, true));
             RAD_ARCH_TRY(dhead.declare_gemm(b, gh, rows, g.n_vocab_all, b_hd, b_dq, b_ds, b_dsum,
                                             b_dlog));
             RAD_ARCH_TRY(dhead.topk.declare_topk(b, gh, rows, g.n_vocab_all, kTopR, g.dtype, false,
