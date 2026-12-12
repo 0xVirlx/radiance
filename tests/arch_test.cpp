@@ -7269,6 +7269,88 @@ TEST(gemma4_probe_names_the_heads_operating_depth) {
     CHECK_EQ(q.draft_depth, 0);
 }
 
+/* A 2-bit copy of the assistant's own table (`mtp.draft_head.weight`, made by a recipe rule from
+ * draft.model.embed_tokens.weight): a draft round reads it through quant_act_i8 + gemm_nt_q w2a8,
+ * takes a top-8 shortlist, and rescores the 8 against the exact head (logit_rerank). The proposal
+ * is the shortlist's column 0, written past the sampler; the head's logits_gemm is not declared. */
+namespace {
+RadEncoding gemma4_u2_head() {
+    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+    rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+    return u2;
+}
+
+void check_gemma4_q2_head(RadBuilder& b, StepFn step) {
+    CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_SERIAL);
+    REQUIRE(b.drafter.proposal != 0);
+    CHECK_EQ(b.drafter.proposal_pitch, 8);
+
+    const RecWeight* dh = find_w(b, "mtp.draft_head.weight");
+    REQUIRE(dh != nullptr);
+    CHECK_EQ(dh->d.shape[0], 262144); CHECK_EQ(dh->d.shape[1], 1024);
+    CHECK_EQ(dh->d.shard, RAD_SHARD_NONE);
+    const RecMap* mdh = find_map(b, "mtp.draft_head.weight");
+    REQUIRE(mdh != nullptr);
+    CHECK_EQ(mdh->src[0], std::string("draft.model.embed_tokens.weight"));
+
+    CHECK_EQ(count_op(b, "logits_gemm"), 1);      /* the trunk's only */
+    const RecOp* q = nullptr;
+    for (const auto& o : b.ops)
+        if (o.op == "gemm_nt_q" && param(&o, "dtype") && param(&o, "dtype")->sval == "w2a8") q = &o;
+    REQUIRE(q != nullptr);
+    CHECK_EQ(pint(q, "N"), 262144); CHECK_EQ(pint(q, "K"), 1024);
+    const RecOp* tk = find_op(b, "row_topk");
+    REQUIRE(tk != nullptr);
+    CHECK_EQ(pint(tk, "R"), 8); CHECK_EQ(pint(tk, "N"), 262144);
+    const RecOp* rr = find_op(b, "logit_rerank");
+    REQUIRE(rr != nullptr);
+    CHECK_EQ(pint(rr, "R"), 8); CHECK_EQ(pint(rr, "n_embd"), 1024);
+    CHECK_EQ(pint(rr, "n_vocab"), 262144);
+    REQUIRE(rr->w.size() == 1);
+    const RecWeight* lm = find_w(b, "mtp.output.weight");
+    REQUIRE(lm != nullptr);
+    CHECK(&b.weights[(size_t)rr->w[0] - 1] == lm);           /* rescored against the head's own table */
+
+    for (int pass : { -1, 2 }) {
+        RadBatch batch = head_batch(pass);
+        RadCtx c = run_step_ok(b, step, batch);
+        const std::vector<std::string> got = issued_ops(b, c);
+        REQUIRE(got.size() >= 6);
+        const std::vector<std::string> tail(got.end() - 6, got.end());
+        CHECK_EQ(join(tail), join({ "rmsnorm", "quant_act_i8", "gemm_nt_q", "row_topk",
+                                    "logit_rerank", "gemm_nt" }));
+    }
+    /* check_ops_and_weights, less the scale plane: a view of the head's own weight, no map */
+    for (const auto& o : b.ops)
+        if (o.resolved) CHECK(o.uses_declared);
+    for (const auto& w : b.weights)
+        if (w.name != "mtp.draft_head.scale") CHECK(find_map(b, w.name) != nullptr);
+}
+}  /* namespace */
+
+TEST(gemma4_assistant_with_a_2bit_head_proposes_a_reranked_shortlist) {
+    RadBuilder b;
+    b.encs = { { "mtp.draft_head", gemma4_u2_head() },
+               { "mtp.output.", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
+    RadModelMeta meta = gemma4_draft_meta();
+    declare_ok_spec(gemma4_bf16::declare, b, meta, 3);
+    check_gemma4_q2_head(b, gemma4_bf16::step);
+}
+
+/* The 2-bit head is whole on one rank: its shortlist bypasses the sampler's cross-rank merge, so
+ * at two ranks a draft reads the full table through the sampler chain, as without the weight. */
+TEST(gemma4_assistant_at_two_ranks_drafts_through_the_full_head) {
+    RadBuilder b;
+    b.encs = { { "mtp.draft_head", gemma4_u2_head() } };
+    RadModelMeta meta = gemma4_draft_meta();
+    declare_ok_spec(gemma4_bf16::declare, b, meta, 3, 0, 2);
+    CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_SERIAL);
+    CHECK_EQ((int)b.drafter.proposal, 0);
+    CHECK(find_w(b, "mtp.draft_head.weight") == nullptr);
+    CHECK_EQ(count_op(b, "logit_rerank"), 0);
+    CHECK_EQ(count_op(b, "logits_gemm"), 2);
+}
+
 /* The 12B's assistant: the same head under the name Gemma4UnifiedAssistantForCausalLM, width
  * 1024 over a 3840 trunk, 16 q heads over the trunk's 8 sliding and one global KV head. */
 const char* k_gem12d_keys[] = {
@@ -7441,6 +7523,49 @@ TEST(a_gemma4_moe_trunk_declares_both_arms_and_the_joins) {
     CHECK_EQ(count_op(b, "all_reduce"),    0);   /* world 1 */
 
     check_ops_and_weights(b);
+}
+
+/* The 26B-A4B with its assistant (Google's gemma-4-26B-A4B-it-assistant: width 1024, four layers,
+ * the trunk's 8 / 2 kv heads of 256 / 512): the same 2-bit shortlist head as the dense plugin. */
+TEST(a_gemma4_moe_assistant_with_a_2bit_head_proposes_a_reranked_shortlist) {
+    std::vector<const char*> keys(std::begin(k_g4moe_keys), std::end(k_g4moe_keys));
+    std::vector<const char*> vals(std::begin(k_g4moe_vals), std::end(k_g4moe_vals));
+    const char* dk[] = {
+        "draft.architectures", "draft.backbone_hidden_size", "draft.use_ordered_embeddings",
+        "draft.text_config.hidden_size", "draft.text_config.num_hidden_layers",
+        "draft.text_config.layer_types", "draft.text_config.num_attention_heads",
+        "draft.text_config.num_key_value_heads", "draft.text_config.num_global_key_value_heads",
+        "draft.text_config.head_dim", "draft.text_config.global_head_dim",
+        "draft.text_config.intermediate_size", "draft.text_config.sliding_window",
+        "draft.text_config.vocab_size", "draft.text_config.rms_norm_eps",
+        "draft.text_config.rope_parameters.sliding_attention.rope_theta",
+        "draft.text_config.rope_parameters.full_attention.rope_theta",
+        "draft.text_config.rope_parameters.full_attention.partial_rotary_factor",
+    };
+    const char* dv[] = {
+        "Gemma4AssistantForCausalLM", "2816", "0", "1024", "4",
+        "sliding_attention sliding_attention sliding_attention full_attention", "16",
+        "8", "2", "256", "512", "8192", "1024", "262144", "1e-06",
+        "10000", "1000000", "0.25",
+    };
+    keys.insert(keys.end(), std::begin(dk), std::end(dk));
+    vals.insert(vals.end(), std::begin(dv), std::end(dv));
+    RadModelMeta meta = gemma4_moe_meta();
+    attach_kv(meta, keys, vals);
+
+    {   /* without the 2-bit head: the sampler chain, as before */
+        RadBuilder b;
+        declare_ok_spec(gemma4::declare, b, meta, 2);
+        CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_SERIAL);
+        CHECK_EQ((int)b.drafter.proposal, 0);
+        CHECK(find_w(b, "mtp.draft_head.weight") == nullptr);
+        CHECK_EQ(count_op(b, "logit_rerank"), 0);
+    }
+    RadBuilder b;
+    b.encs = { { "mtp.draft_head", gemma4_u2_head() },
+               { "mtp.output.", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
+    declare_ok_spec(gemma4::declare, b, meta, 2);
+    check_gemma4_q2_head(b, gemma4::step);
 }
 
 /* The sliding group is a window group at the width the attention op reads, the full layers'

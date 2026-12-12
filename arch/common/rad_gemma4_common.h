@@ -5,6 +5,7 @@
 
 #include "rad_arch.h"
 #include "rad_block_dflash1.h"
+#include "rad_draft_head.h"
 
 #include <cmath>
 #include <cstdio>
@@ -166,6 +167,18 @@ struct Gemma4HeadT {
     LinearT ln_pre{}, ln_post{};
     rad_op op_hsrc = 0, op_hcopy = 0, op_embed = 0, op_embed_ar = 0, op_ecopy = 0, op_norm = 0,
            op_logits = 0, op_cap = 0;
+
+    /* The 2-bit draft head: a recipe's u2 copy of the head's own table (`mtp.draft_head.weight`
+     * <- draft.model.embed_tokens.weight). A draft round reads it through quant_act_i8 + gemm_nt_q
+     * at w2a8 (a quarter of the int8 table's bytes), keeps a top-kTopR shortlist, and rescores the
+     * shortlist against the exact table (logit_rerank), as Qwen4's MTP head does
+     * (rad_block_mtp_hc.h, kDraftTopR: 8 recovered 99.63 % agreement there). The proposal is
+     * column 0 of `b_didx`, written past the sampler; the head's logits_gemm is not declared.
+     * Drafts are verified by the trunk, so this costs acceptance only, never an emitted token. */
+    static constexpr int64_t kTopR = 8;
+    bool        q2 = false;
+    DraftHeadQ2 dhead{};
+    rad_buf b_dq = 0, b_ds = 0, b_dsum = 0, b_dlog = 0, b_didx = 0, b_dval = 0;
 
     int declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, const Geom& trunk,
                 const ClassGeom& cs, const ClassGeom& cg, rad_kvgroup kv_s, rad_kvgroup kv_g,
@@ -443,6 +456,42 @@ struct Gemma4HeadT {
         w_lm = decl_w(b, nm.f("mtp.output.weight"), weight_codes_dtype(b, nm.f("mtp.output.weight"), RAD_BF16),
                       {g.n_vocab, n}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_layer((int)(base + n_l)));
         op_norm = norm(w_norm, b_x, b_hd);
+
+        /* The name map is declared whatever the answer, so rad-convert sees the weight a recipe
+         * rule can quantise. Whole on one rank only: its shortlist bypasses the sampler's
+         * cross-rank merge, so at more ranks a draft reads the full table as before. */
+        const bool have_q2 = mtp_draft_head_q2(b, nm.f("mtp.draft_head.weight"),
+                                               nm.ckpt("draft.model.embed_tokens.weight"));
+        if (have_q2 && g.world > 1)
+            rad_note(b, "the assistant's 2-bit draft head is whole on one rank; at %d ranks its "
+                        "drafts read mtp.output.weight instead", g.world);
+        q2 = have_q2 && g.world == 1;
+        if (q2) {
+            if (n % DraftHeadQ2::W2_GROUP) return RAD_E_INVAL;
+            Geom gh = g;
+            gh.n_embd = n;
+            const int64_t mpad = ((rows + 15) / 16) * 16;
+            b_dq   = decl_b(b, nm.f("mtp_dq"),   RAD_I8,  {rows, n});
+            b_ds   = decl_b(b, nm.f("mtp_ds"),   RAD_F32, {rows, 1});
+            b_dsum = decl_b(b, nm.f("mtp_dsum"), RAD_F32, {n / DraftHeadQ2::W2_GROUP, mpad});
+            b_dlog = decl_b(b, nm.f("mtp_dlog"), g.act_dtype, {rows, g.n_vocab_all});
+            /* Persistent: the engine reads the proposal after the pass, and post_proj (and any
+             * block declared after the head) runs after the rerank writes it, so a transient
+             * plane's bytes could be handed to their scratch first. */
+            b_didx = decl_b(b, nm.f("mtp_didx"), RAD_I32, {rows, kTopR}, RAD_BUF_PERSIST);
+            b_dval = decl_b(b, nm.f("mtp_dval"), RAD_F32, {rows, kTopR}, RAD_BUF_PERSIST);
+            if (!b_dq || !b_ds || !b_dsum || !b_dlog || !b_didx || !b_dval) return RAD_E_INVAL;
+            RAD_ARCH_TRY(dhead.declare_weights(b, nm.f("mtp.draft_head.weight"),
+                                               nm.f("mtp.draft_head.scale"), g.n_vocab_all, n,
+                                               RAD_SHARD_NONE, grp_layer((int)(base + n_l)),
+                                               false, true));
+            RAD_ARCH_TRY(dhead.declare_gemm(b, gh, rows, g.n_vocab_all, b_hd, b_dq, b_ds, b_dsum,
+                                            b_dlog));
+            RAD_ARCH_TRY(dhead.topk.declare_topk(b, gh, rows, g.n_vocab_all, kTopR, g.dtype, false,
+                                                 b_dlog, b_didx, b_dval, 0));
+            RAD_ARCH_TRY(dhead.declare_rerank(b, gh, rows, kTopR, g.n_vocab, false, w_lm, b_hd,
+                                              b_didx, b_dval, 0));
+        }
         if (g.world == 2 && g.wire_exact && std::strcmp(g.dtype, "bf16") == 0 &&
             (n % 8) == 0 && n <= 30720 && rad_op_declared(b, "ar_sandwich_rmsnorm")) {
             auto decl_j = [&](rad_weight w_next, rad_weight w_post, rad_weight w_sc, rad_buf y_out) {
@@ -468,18 +517,22 @@ struct Gemma4HeadT {
                 L.op_j_ma = decl_j(w_nx, L.w_fpost, L.w_scalar, y_nx);
             }
         }
-        op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_vocab", g.n_vocab),
-                                    RAD_INT("n_embd", n), RAD_STR("dtype", g.dtype)),
-                         RAD_WEIGHTS(w_lm)),
-                       {b_hd}, {logits});
-        if (softcap > 0.0)
-            op_cap = rw(b, RAD_OP(b, "logit_softcap",
-                          RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_vocab),
-                                     RAD_F64("cap", softcap), RAD_STR("dtype", "f32")),
-                          RAD_NOWEIGHTS),
-                        {logits}, {logits});
-        if (!op_norm || !op_logits || (softcap > 0.0 && !op_cap)) return RAD_E_INVAL;
+        /* The full head, unless the 2-bit one proposes (a softcap is monotone, so the shortlist's
+         * argmax needs none). */
+        if (!q2) {
+            op_logits = rw(b, RAD_OP(b, "logits_gemm",
+                             RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_vocab", g.n_vocab),
+                                        RAD_INT("n_embd", n), RAD_STR("dtype", g.dtype)),
+                             RAD_WEIGHTS(w_lm)),
+                           {b_hd}, {logits});
+            if (softcap > 0.0)
+                op_cap = rw(b, RAD_OP(b, "logit_softcap",
+                              RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_vocab),
+                                         RAD_F64("cap", softcap), RAD_STR("dtype", "f32")),
+                              RAD_NOWEIGHTS),
+                            {logits}, {logits});
+        }
+        if (!op_norm || (!q2 && (!op_logits || (softcap > 0.0 && !op_cap)))) return RAD_E_INVAL;
         RAD_ARCH_TRY(ln_post.declare(b, nm, g, nm.f("mtp.post_proj"), { nm.ckpt("draft.post_projection.weight") },
                                      n_trunk, n, RAD_SHARD_NONE, grp_layer((int)(base + n_l)),
                                      b_hd, b_hn));
@@ -571,8 +624,13 @@ struct Gemma4HeadT {
         }
 
         if (!entry_normed) RAD_ISSUE(c, op_norm, brows(b_x, T), RAD_W(w_norm), brows(b_hd, T));
-        RAD_ISSUE_N(c, op_logits, T, brows(b_hd, T), RAD_W(w_lm), brows(logits, T));
-        if (op_cap) RAD_ISSUE_N(c, op_cap, T, brows(logits, T), brows(logits, T));
+        if (q2) {
+            dhead.step_logits(c, T, b_hd, b_dq, b_ds, b_dsum, b_dlog);
+            dhead.step_topk_rerank_merge(c, T, b_hd, b_dlog, b_didx, b_dval, 0, 0, w_lm);
+        } else {
+            RAD_ISSUE_N(c, op_logits, T, brows(b_hd, T), RAD_W(w_lm), brows(logits, T));
+            if (op_cap) RAD_ISSUE_N(c, op_cap, T, brows(logits, T), brows(logits, T));
+        }
         ln_post.step(c, b_hd, b_hn, T);
     }
 };
