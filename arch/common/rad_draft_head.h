@@ -2,8 +2,8 @@
  *
  *   DraftTopK    -- row_topk over a rank's vocab slice + optional TP all_gather of (id, val) pairs
  *                   + row_topk_merge (shortlist of R candidates) or pair_argmax (global top-1).
- *   DraftHeadQ2  -- optional 2-bit / 8-bit / bf16 draft head (weights, quant_act_i8 + gemm_nt_q or
- *                   gemm_nt / logits_gemm, optional logit_rerank, and DraftTopK).
+ *   DraftHeadQ2  -- optional 2-bit / 4-bit / 8-bit / bf16 draft head (weights, quant_act_i8 +
+ *                   gemm_nt_q or gemm_nt / logits_gemm, optional logit_rerank, and DraftTopK).
  *
  * Used by DFlash2, DSpark, MTP-Q, MTP-HC, the Gemma 4 assistant, Gemma4-DFlash, Muse-DFlash and
  * ERNIE-DSpark.
@@ -17,16 +17,15 @@
 
 namespace rad { namespace arch {
 
-/* mtp_draft_head_codes: the same name map, answering the stored codes' dtype (RAD_U2, RAD_U4, ...; 0
- * when the model holds no such weight), for a head that also takes a 4-bit copy.
+/* mtp_draft_head_codes: declares the name map of the low-bit draft head `head` (the checkpoint
+ * lm_head `lm` under its own name, which a recipe quantises to u2 -- or u4 -- codes with an f16
+ * scale and a zero per group of 128) and returns the stored codes' dtype: RAD_U2, RAD_U4, ..., or
+ * 0 when the model holds no such weight (no such recipe), and draft rounds read the full head.
+ * mtp_draft_head_q2: the same, answering whether the codes are two-bit.
  *
- * Declares the name map of the 2-bit draft head `head` (the checkpoint lm_head `lm` under its own
- * name, quantised by a recipe to u2 codes with an f16 scale and u8 zero per group of 128) and
- * returns whether the model holds it at two bits. If not (no such recipe), draft rounds read the
- * full head.
- *
- * Called once by the plugin, before it declares the head's buffers; the block infers the answer
- * from whether those buffers exist. */
+ * The codes' dtype alone does not say the head is servable: the caller checks the whole encoding
+ * (DraftHeadQ2::low_bit_codes), records its decision, and declares the head's buffers only when
+ * the low-bit head is used. Called once by the plugin, before anything of the head. */
 inline uint32_t mtp_draft_head_codes(RadBuilder* b, const char* head, const char* lm) {
     if (!head || !lm) return 0;
     if (map_copy(b, head, lm) < 0) return 0;
@@ -201,9 +200,29 @@ struct DraftHeadQ2 {
     rad_op     op_drerank = 0;
     DraftTopK  topk{};
 
+    /* The codes of an unrotated affine head on the w2a8 grid -- U2 codes (or, with allow_u4, U4 on
+     * the same grid, which w4a8_asym reads), an F16 scale and a U8 or U4 zero per W2_GROUP columns:
+     * the subset of the w2a8 / w4a8_asym encodings that every layout hook in the tree takes. 0 for
+     * any other encoding. */
+    static uint32_t low_bit_codes(const RadEncoding& enc, bool allow_u4) {
+        const uint32_t codes[2] = { RAD_U2, RAD_U4 }, zeros[2] = { RAD_U8, RAD_U4 };
+        for (int c = 0; c < (allow_u4 ? 2 : 1); ++c)
+            for (uint32_t z : zeros) {
+                RadEncoding e = rad_enc_affine(codes[c], RAD_F16, 1, W2_GROUP);
+                rad_enc_add_plane(&e, "zero", z, 1, W2_GROUP);
+                if (rad_enc_equal(&enc, &e)) return codes[c];
+            }
+        return 0;
+    }
+    static uint32_t low_bit_codes(RadBuilder* b, const char* dhn, bool allow_u4) {
+        RadEncoding e{};
+        return weight_enc(b, dhn, &e) ? low_bit_codes(e, allow_u4) : 0;
+    }
+
     /* Declare the draft head weight views (caller has already called map_copy for `dhn`).
      *   - allow_i8_bf16: also accept symmetric i8[1x128] or plain bf16 encodings (DFlash2).
-     *   - verify_u2:     strictly verify unrotated U2 + F16 scale + U8 zero per 128 (MTP-Q).
+     *   - verify_u2:     verify unrotated U2 + F16 scale + U8 or U4 zero per 128 (low_bit_codes,
+     *                    MTP-Q); any other encoding is RAD_E_DTYPE.
      *   - allow_u4:      with verify_u2, also accept U4 codes on that grid (the Gemma 4 assistant):
      *                    w4a8_asym reads the same int8 activation and group sums as w2a8. */
     int declare_weights(RadBuilder* b, const char* dhn, const char* scale_name,
@@ -240,17 +259,14 @@ struct DraftHeadQ2 {
             return (w_dh && (head_bf16 || w_dhs)) ? RAD_OK : RAD_E_INVAL;
         }
         if (verify_u2) {
-            RadEncoding enc{}, expected = rad_enc_affine(RAD_U2, RAD_F16, 1, W2_GROUP);
-            rad_enc_add_plane(&expected, "zero", RAD_U8, 1, W2_GROUP);
-            RadEncoding expected4 = rad_enc_affine(RAD_U4, RAD_F16, 1, W2_GROUP);
-            rad_enc_add_plane(&expected4, "zero", RAD_U8, 1, W2_GROUP);
-            const bool known = weight_enc(b, dhn, &enc);
-            head_u4 = allow_u4 && known && rad_enc_equal(&enc, &expected4);
-            if (!known || (!head_u4 && !rad_enc_equal(&enc, &expected))) {
+            const uint32_t codes = low_bit_codes(b, dhn, allow_u4);
+            if (!codes) {
                 std::fprintf(stderr, "radiance: %s requires unrotated U2%s codes with an F16 scale "
-                                     "and U8 zero per group of 128\n", dhn, allow_u4 ? " or U4" : "");
+                                     "and a U8 or U4 zero per group of 128\n", dhn,
+                             allow_u4 ? " or U4" : "");
                 return RAD_E_DTYPE;
             }
+            head_u4 = codes == RAD_U4;
         }
         w_dh  = decl_view(b, dhn, nullptr, "codes", head_u4 ? RAD_U4 : RAD_U2, { hrows, K },
                           RAD_ACCESS_PER_TOKEN, shard, grp);

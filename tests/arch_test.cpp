@@ -7364,6 +7364,96 @@ TEST(gemma4_assistant_at_two_ranks_drafts_through_the_full_head) {
     CHECK_EQ(count_op(b, "logits_gemm"), 2);
 }
 
+/* The low-bit head is optional: whatever keeps it from being served leaves the drafts on the full
+ * head (mtp.output.weight through the sampler chain), as before the head, with a note -- never a
+ * failed load. */
+namespace {
+void check_gemma4_full_head_drafts(RadBuilder& b) {
+    CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_SERIAL);
+    CHECK_EQ((int)b.drafter.proposal, 0);
+    CHECK_EQ(count_op(b, "logit_rerank"), 0);
+    CHECK_EQ(count_op(b, "logits_gemm"), 2);      /* the trunk's and the head's own */
+    CHECK_EQ(count_op(b, "quant_act_i8"), 0);     /* nothing of the low-bit head is declared */
+    CHECK(find_w(b, "mtp.draft_head.weight") == nullptr);
+    CHECK(find_w(b, "mtp.draft_head.scale") == nullptr);
+    /* A draft pass reads the full head: its logits_gemm over mtp.output.weight, no shortlist. */
+    const RecWeight* lm = find_w(b, "mtp.output.weight");
+    REQUIRE(lm != nullptr);
+    RadBatch batch = head_batch(2);
+    RadCtx c = run_step_ok(b, gemma4_bf16::step, batch);
+    const std::vector<std::string> got = issued_ops(b, c);
+    for (const char* none : { "gemm_nt_q", "row_topk", "logit_rerank", "quant_act_i8" })
+        CHECK(std::find(got.begin(), got.end(), std::string(none)) == got.end());
+    const RecIssue* head = nullptr;
+    for (const auto& is : c.issues)
+        if (b.op_of(is.op)->op == "logits_gemm" && b.op_of(is.op)->w.size() == 1 &&
+            &b.weights[(size_t)b.op_of(is.op)->w[0] - 1] == lm)
+            head = &is;
+    CHECK(head != nullptr);
+    bool noted = false;
+    for (const auto& n : b.notes)
+        if (n.find("drafts read mtp.output.weight instead") != std::string::npos) noted = true;
+    CHECK(noted);
+}
+}  /* namespace */
+
+TEST(gemma4_assistant_falls_back_to_the_full_head_over_an_encoding_it_cannot_read) {
+    RadBuilder b;
+    RadEncoding g64 = rad_enc_affine(RAD_U2, RAD_F16, 1, 64);    /* groups of 64, not 128 */
+    rad_enc_add_plane(&g64, "zero", RAD_U8, 1, 64);
+    b.encs = { { "mtp.draft_head", g64 },
+               { "mtp.output.", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
+    RadModelMeta meta = gemma4_draft_meta();
+    declare_ok_spec(gemma4_bf16::declare, b, meta, 3);
+    check_gemma4_full_head_drafts(b);
+    CHECK_EQ(count_op(b, "gemm_nt_q"), 0);
+}
+
+/* libquant's standard asymmetric form keeps a u4 zero beside the codes; the w2a8 and w4a8_asym
+ * layout hooks take it as they take a u8 one, so the plugin declares the head over it (the hooks
+ * themselves are not run here). */
+TEST(gemma4_assistant_reads_a_low_bit_head_with_a_u4_zero_plane) {
+    for (uint32_t codes : { (uint32_t)RAD_U2, (uint32_t)RAD_U4 }) {
+        RadBuilder b;
+        RadEncoding e = rad_enc_affine(codes, RAD_F16, 1, 128);
+        rad_enc_add_plane(&e, "zero", RAD_U4, 1, 128);
+        b.encs = { { "mtp.draft_head", e },
+                   { "mtp.output.", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
+        RadModelMeta meta = gemma4_draft_meta();
+        declare_ok_spec(gemma4_bf16::declare, b, meta, 3);
+        check_gemma4_q2_head(b, gemma4_bf16::step, codes == RAD_U4 ? "w4a8_asym" : "w2a8");
+    }
+}
+
+TEST(gemma4_assistant_falls_back_to_the_full_head_over_other_stored_codes) {
+    RadBuilder b;
+    b.encs = { { "mtp.draft_head", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) },
+               { "mtp.output.", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
+    RadModelMeta meta = gemma4_draft_meta();
+    declare_ok_spec(gemma4_bf16::declare, b, meta, 3);
+    check_gemma4_full_head_drafts(b);
+    CHECK_EQ(count_op(b, "gemm_nt_q"), 0);
+}
+
+TEST(gemma4_assistant_falls_back_to_the_full_head_at_a_width_not_in_whole_groups) {
+    RadModelMeta meta = gemma4_draft_meta();
+    std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
+    std::vector<const char*> vals(meta.kv_val, meta.kv_val + meta.n_kv);
+    bool set = false;
+    for (size_t i = 0; i < keys.size(); ++i)
+        if (std::string(keys[i]) == "draft.text_config.hidden_size") {
+            vals[i] = "1000";
+            set = true;
+        }
+    REQUIRE(set);
+    meta.n_kv = (int)keys.size(); meta.kv_key = keys.data(); meta.kv_val = vals.data();
+    RadBuilder b;
+    b.encs = { { "mtp.draft_head", gemma4_u2_head() } };
+    declare_ok_spec(gemma4_bf16::declare, b, meta, 3);
+    check_gemma4_full_head_drafts(b);
+    CHECK_EQ(count_op(b, "gemm_nt_q"), 0);
+}
+
 /* The 12B's assistant: the same head under the name Gemma4UnifiedAssistantForCausalLM, width
  * 1024 over a 3840 trunk, 16 q heads over the trunk's 8 sliding and one global KV head. */
 const char* k_gem12d_keys[] = {
@@ -12774,7 +12864,8 @@ TEST(qwen35_w8a8_steps_lint_clean_with_its_mtp_head_and_a_dflash2_drafter) {
 namespace {
 
 /* Split target as prepared by vhead.py; each class covers complete tiles on both TP ranks. */
-void q35_split_head(RadBuilder& b, bool draft, int draft_group = 128) {
+void q35_split_head(RadBuilder& b, bool draft, int draft_group = 128,
+                    uint32_t draft_zero = RAD_U8) {
     w8a8_encs(&b);
     const int64_t rows[] = {130560, 31744, 41472, 44544};
     const uint32_t dt[] = {RAD_U3, RAD_U4, RAD_U5, RAD_U6};
@@ -12793,7 +12884,7 @@ void q35_split_head(RadBuilder& b, bool draft, int draft_group = 128) {
     }
     if (draft) {
         RadEncoding e = rad_enc_affine(RAD_U2, RAD_F16, 1, draft_group);
-        rad_enc_add_plane(&e, "zero", RAD_U8, 1, draft_group);
+        rad_enc_add_plane(&e, "zero", draft_zero, 1, draft_group);
         b.encs.emplace_back("mtp.draft_head.weight", e);
     }
 }
@@ -12946,6 +13037,24 @@ TEST(qwen35_u2_mtp_couples_each_round_after_the_global_shortlist) {
         const auto invalid = run_passes(b, qwen35_w8a8::step, {past.get()}, rank, world);
         CHECK(!invalid[0]->step_fail.empty());
     }
+}
+
+/* MTP-Q's head check is DraftHeadQ2::low_bit_codes, shared with the Gemma assistant: a u4 zero
+ * plane (libquant's standard asymmetric form, which every w2a8 layout hook takes) is accepted like
+ * a u8 one; a head on another grid is refused
+ * (qwen35_split_target_loads_only_a_usable_requested_drafter). */
+TEST(qwen35_u2_mtp_accepts_a_u4_zero_plane) {
+    MetaKV mk = q35w8a8_meta();
+    RadBuilder b;
+    q35_split_head(b, true, 128, RAD_U4);
+    RadBuildCtx ctx = spec_ctx(0, 1, 3);
+    REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const RecOp* q = nullptr;
+    for (const auto& o : b.ops)
+        if (o.op == "gemm_nt_q" && param(&o, "dtype") && param(&o, "dtype")->sval == "w2a8") q = &o;
+    REQUIRE(q != nullptr);
+    CHECK_EQ(find_w(b, "mtp.draft_head.weight")->d.dtype, (uint32_t)RAD_U2);
+    CHECK(find_b(b, "mtp_dlog") != nullptr);
 }
 
 TEST(qwen35_u2_mtp_rejects_unservable_coupling) {

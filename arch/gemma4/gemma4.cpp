@@ -1905,9 +1905,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.have_head = true;
 
         /* Serial drafter: `max_spec` dependent passes, each embedding the last one's proposal,
-         * through the ordinary sampler chain (proposal 0), or with a 2-bit draft head from its
-         * reranked shortlist (column 0 of mtp_didx, past the sampler). The head has no cache of
-         * its own, so the core stages every pass at the committed position. */
+         * through the ordinary sampler chain (proposal 0), or with a low-bit (2- or 4-bit) draft
+         * head from its reranked shortlist (column 0 of mtp_didx, past the sampler). The head has
+         * no cache of its own, so the core stages every pass at the committed position. */
         RadDrafterDecl dd{};
         dd.name           = "mtp";
         dd.kind           = RAD_DRAFT_SERIAL;

@@ -463,13 +463,30 @@ struct Gemma4HeadT {
          * cross-rank merge, so at more ranks a draft reads the full table as before. */
         const uint32_t dh_codes = mtp_draft_head_codes(b, nm.f("mtp.draft_head.weight"),
                                                        nm.ckpt("draft.model.embed_tokens.weight"));
-        const bool have_q2 = dh_codes == RAD_U2 || dh_codes == RAD_U4;
+        const bool have_q2 = dh_codes != 0;   /* any stored head; low_bit_codes decides below */
         if (have_q2 && g.world > 1)
-            rad_note(b, "the assistant's low-bit draft head is whole on one rank; at %d ranks its "
-                        "drafts read mtp.output.weight instead", g.world);
+            rad_note(b, "the assistant's stored draft head is served whole on one rank only; at %d "
+                        "ranks its drafts read mtp.output.weight instead", g.world);
         q2 = have_q2 && g.world == 1;
+        /* The low-bit head is optional: a width that is not whole groups or an encoding the w2a8 /
+         * w4a8_asym hooks do not take leaves the drafts on mtp.output.weight, as before the head.
+         * Both are decided before anything of the head is declared. (A backend with no gemm_nt_q
+         * row at the head's dtype -- libcdna and libv20 at w4a8_asym, libr3d below 17 rows --
+         * still fails the load: the builder has no way to ask before the weight views exist, and
+         * a declined op leaves its two-plane scale view unread.) */
+        if (q2 && n % DraftHeadQ2::W2_GROUP) {
+            rad_note(b, "the assistant's low-bit draft head needs a width in whole groups of %d "
+                        "(it is %lld); its drafts read mtp.output.weight instead",
+                     (int)DraftHeadQ2::W2_GROUP, (long long)n);
+            q2 = false;
+        }
+        if (q2 && !DraftHeadQ2::low_bit_codes(b, nm.f("mtp.draft_head.weight"), true)) {
+            rad_note(b, "mtp.draft_head.weight is not unrotated U2 or U4 codes with an F16 scale "
+                        "and a U8 or U4 zero per group of %d; the assistant's drafts read "
+                        "mtp.output.weight instead", (int)DraftHeadQ2::W2_GROUP);
+            q2 = false;
+        }
         if (q2) {
-            if (n % DraftHeadQ2::W2_GROUP) return RAD_E_INVAL;
             Geom gh = g;
             gh.n_embd = n;
             const int64_t mpad = ((rows + 15) / 16) * 16;
@@ -519,7 +536,7 @@ struct Gemma4HeadT {
                 L.op_j_ma = decl_j(w_nx, L.w_fpost, L.w_scalar, y_nx);
             }
         }
-        /* The full head, unless the 2-bit one proposes (a softcap is monotone, so the shortlist's
+        /* The full head, unless the low-bit one proposes (a softcap is monotone, so the shortlist's
          * argmax needs none). */
         if (!q2) {
             op_logits = rw(b, RAD_OP(b, "logits_gemm",
