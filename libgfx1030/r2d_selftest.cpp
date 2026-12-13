@@ -33992,7 +33992,8 @@ static bool ar_pattern_check(const RadKernelInfo* row, const std::vector<int>& d
             }
             const int64_t words = n * (bf ? 2 : 4) / 16;
             const std::string label =
-                what + " numel " + std::to_string(n) + " (" + std::to_string(words) +
+                what + (run.salt_rounds ? " round " + std::to_string(k) : std::string()) +
+                " numel " + std::to_string(n) + " (" + std::to_string(words) +
                 " words, % " + std::to_string(world) + " = " +
                 std::to_string(words % world) +
                 ((int)k == run.oop ? ", out of place" : ", in place") +
@@ -40673,9 +40674,12 @@ static void phys8_regression(const Plugin& pl) {
     }
     ok("phys8 topology (8 distinct gfx103x PCI devices + 56/56 directed P2P pairs)", true);
 
+    bool matched = false;
     for (const char* base : { "ar_oneshot_8rank_exact", "ar_twoshot_8rank_exact",
                               "ar_twoshot_8rank_ti8", "ar_gather_8rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
+            if (g_case && std::strcmp(g_case, n.c_str()) != 0) continue;
+            matched = true;
             std::printf("\nphys8  %s\n", n.c_str());
             if (std::strstr(base, "gather")) {
                 gather_wide_rank(pl, devs8, n.c_str(), 8);
@@ -40690,6 +40694,7 @@ static void phys8_regression(const Plugin& pl) {
             }
         }
     }
+    if (g_case && !matched) skip(g_case, "not an 8-rank collective row");
 }
 #endif
 
@@ -40784,7 +40789,7 @@ static void usage(void) {
                 "             are printed. R2D_SELFTEST_ONE_CARD=1 runs the eight ranks on\n"
                 "             one card, here and in the eight-rank exact all-reduces' cases.\n"
                 "  --phys8:  require 8 distinct gfx103x PCI devices and 56/56 directed P2P pairs\n"
-                "             (also R2D_SELFTEST_PHYS8=1) and run all 8-rank collective rows.\n"
+                "             (also R2D_SELFTEST_PHYS8=1) and run all 8-rank collective rows (or --case <row>).\n"
                 "  --perfmxf8 M [iters] [experts] [top_k] [skew]:  the same at the FP8 experts with f32\n"
                 "             block scales (moe_gemm_fp8a8_f32scale, GLM's MTP layer).\n"
                 "  --perfmhcpre M [iters]:  mhc_pre (whole, partials alone, finish alone) and\n"
