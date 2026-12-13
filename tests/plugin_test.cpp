@@ -1741,6 +1741,17 @@ TEST(libgfx1030_resolves_tp8_all_reduce_gather_and_gqa3_bs4) {
                      "8192:ar_twoshot_8rank_ti8" + suf +
                      " 524288:ar_twoshot_8rank_ti8" + suf +
                      " 5242880:ar_twoshot_8rank_ti8" + suf + " ");
+            for (const Band& band : b) CHECK_EQ(band.dom[RAD_DOMAIN_DEVICE].ranged_div, 0ll);
+        }
+        for (int64_t numel : { 65504ll, 65536ll, 65544ll }) {
+            Geometry g;
+            g.set_i("world_size", 8);
+            g.set_s("dtype", "bf16");
+            g.set_i("exact", 0);
+            g.set_i("min_bytes", 128 * 1024);
+            g.set_i("numel", numel);
+            CHECK_EQ(picked(r.select("all_reduce", g, RAD_DOMAIN_DEVICE)),
+                     "ar_twoshot_8rank_ti8" + suf);
         }
         for (const char* dt : { "bf16", "f32" }) {
             Geometry g;

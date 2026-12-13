@@ -1110,8 +1110,10 @@ static const RadConstraint cArTi8Ts4Lane[] = {
     C_EQ("world_size", 4), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 128),
     C_EQ("overlap", 1), C_P2P,
 };
+/* No DIV: r2d_rad_ar_twoshot_8rank_ti8 falls back to the exact row when numel % 32 != 0 or
+ * bytes < min_bytes, and ar_setup already checks the 16-byte push alignment. */
 static const RadConstraint cArTi8Ts8[] = {
-    C_EQ("world_size", 8), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16 f16"), C_DIV("numel", 32),
+    C_EQ("world_size", 8), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16 f16"),
     C_P2P,
 };
 
@@ -5161,7 +5163,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "all-reduce (sum), reduce-scatter + all-gather; both hops ride the tiered-int8 wire (double "
   "quant, the owner storing the decode of its own words) -- lossy",
   "exactly 8 ranks, all peer-accessible; groups of 32, split over the shards as evenly as they "
-  "divide (the first groups % 8 take one more); under min_bytes the exact row; cudagraph-safe",
+  "divide (the first groups % 8 take one more); under min_bytes or non-32-element multiples falls back to exact; cudagraph-safe",
   "bf16 / fp16 payload, int8 + fp16 scale + u32 record per group on the wire, fp32 accumulate in "
   "ascending rank order, bit-identical across ranks",
   RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT,

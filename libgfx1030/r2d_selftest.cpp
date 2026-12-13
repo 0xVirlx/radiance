@@ -68,6 +68,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <set>
 #include <string>
 #include <condition_variable>
 #include <mutex>
@@ -613,6 +614,11 @@ static void dump_out(const std::string& name, const std::vector<const std::vecto
  * make room. A test-harness setting: nothing outside this file reads it. */
 static bool st_one_card() {
     const char* e = std::getenv("R2D_SELFTEST_ONE_CARD");
+    return e && *e && std::strcmp(e, "0") != 0;
+}
+
+static bool st_phys8_env() {
+    const char* e = std::getenv("R2D_SELFTEST_PHYS8");
     return e && *e && std::strcmp(e, "0") != 0;
 }
 
@@ -33782,6 +33788,7 @@ struct ArPattern {
     int coded_pattern = 0;             /* 1: ar_coded_value, not ar_pattern_value */
     int coded = -1;                    /* >= 0: the lane row's `coded` launch parameter */
     int form = -1;                     /* >= 0: the eight-rank two-shot's `form` parameter */
+    bool salt_rounds = false;          /* true: salt input per round so reused slots stay distinct */
     /* Set when the ranks share a card (st_one_card): the ranks meet here before their first
      * launch, since an allocation may wait for the card, and the card for a launch spinning on a
      * rank that has not launched yet. */
@@ -33873,8 +33880,9 @@ static void ar_pattern_worker(ArPattern* t) {
         const int64_t n = t->sizes[k];
         const bool oop = (int)k == t->out_of_place;
         if (ok_run) {
+            const int64_t off = t->salt_rounds ? (int64_t)k * 131 : 0;
             for (int64_t i = 0; i < n; ++i) {
-                const float v = ar_value(t->coded_pattern, t->rank, i);
+                const float v = ar_value(t->coded_pattern, t->rank, i + off);
                 if (bf) { const uint16_t b = h_to_bf16(v); std::memcpy(&h[(size_t)i * 2], &b, 2); }
                 else    std::memcpy(&h[(size_t)i * 4], &v, 4);
             }
@@ -33923,6 +33931,7 @@ struct ArPatternRun {
     const char* dtype; std::vector<int64_t> sizes; int oop;
     std::vector<int> pieces = {};      /* per size, as ArPattern::pieces */
     int form = -1;                     /* as ArPattern::form */
+    bool salt_rounds = false;          /* salt input per round for repeated slot reuse */
 };
 
 /* Starts one ArPattern thread a rank, the ranks sharing a barrier when they share a card. */
@@ -33949,7 +33958,7 @@ static bool ar_pattern_check(const RadKernelInfo* row, const std::vector<int>& d
     std::vector<ArPattern> t((size_t)world);
     for (ArPattern& x : t) {
         x.row = row; x.dtype = run.dtype; x.sizes = run.sizes; x.out_of_place = run.oop;
-        x.pieces = run.pieces; x.form = run.form;
+        x.pieces = run.pieces; x.form = run.form; x.salt_rounds = run.salt_rounds;
     }
     ar_pattern_run(t, devs);
     const std::string what = name + " " + run.dtype;
@@ -33967,10 +33976,11 @@ static bool ar_pattern_check(const RadKernelInfo* row, const std::vector<int>& d
         for (size_t k = 0; k < run.sizes.size(); ++k) {
             const int64_t n = run.sizes[k];
             int64_t bad = 0, first = -1;
+            const int64_t off = run.salt_rounds ? (int64_t)k * 131 : 0;
             for (int64_t i = 0; i < n; ++i) {
                 float acc = 0.0f;
                 for (int r = 0; r < world; ++r) {
-                    const float v = ar_rough_value(r, i);
+                    const float v = ar_rough_value(r, i + off);
                     acc += bf ? h_bf16(h_to_bf16(v)) : v;
                 }
                 const float want = bf ? h_bf16(h_to_bf16(acc)) : acc;
@@ -34045,6 +34055,9 @@ static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, cons
             };
             else runs = {
                 { "bf16", { 4194304, 128, 8192, 8256, 4196352, 20971520, 46137344, 4194304 }, 2 },
+                /* Repeated slot reuse straddling kArFenceFromElems = 131072 with salted rounds. */
+                { "bf16", { 131008, 131072, 131136, 131008, 131072, 131136,
+                            131008, 131072, 131136 }, -1, {}, -1, true },
                 { "fp32", { 8192, 8256, 1048576 }, 0 },
             };
         }
@@ -34793,9 +34806,10 @@ struct ArTi8 {
     int per_card = 1;
 };
 
-static float ar_ti8_value(int rank, int64_t i) {
-    if (rank == 1 && i % 997 == 13) return 900.0f;   /* exact in bf16 */
-    return ar_pattern_value(rank, i);
+static float ar_ti8_value(int rank, int64_t i, int round = 0) {
+    const int64_t j = i + (int64_t)round * 131;
+    if (rank == 1 && j % 997 == 13) return 900.0f;   /* exact in bf16 */
+    return ar_pattern_value(rank, j);
 }
 
 static void ar_ti8_worker(ArTi8* t) {
@@ -34820,9 +34834,11 @@ static void ar_ti8_worker(ArTi8* t) {
         }
         const bool ok_run = t->rc_init == RAD_OK && t->rc_launch != RAD_E_NOMEM;
         std::vector<uint16_t> h(ok_run ? (size_t)most : 0);
-        for (int64_t n : t->sizes) {
+        for (size_t k = 0; k < t->sizes.size(); ++k) {
+            const int64_t n = t->sizes[k];
             if (ok_run) {
-                for (int64_t i = 0; i < n; ++i) h[(size_t)i] = h_to_bf16(ar_ti8_value(t->rank, i));
+                for (int64_t i = 0; i < n; ++i)
+                    h[(size_t)i] = h_to_bf16(ar_ti8_value(t->rank, i, (int)k));
                 hip_ck(hipMemcpyAsync(buf, h.data(), (size_t)n * 2, hipMemcpyHostToDevice, st), "hipMemcpyAsync", __LINE__);
                 st_stream_sync(st);
             }
@@ -34871,12 +34887,18 @@ static void ar_wide_ti8(const Plugin& pl, const std::vector<int>& devs, const ch
         skip(name, (std::string("needs ") + std::to_string(world) + " gfx103x cards").c_str());
         return;
     }
-    /* 32768 is under the 128 KiB floor and 65544 is not whole groups (at four ranks, not whole
-     * SHARD groups -- the 4-rank wire tiles numel by 128): both exact. The rest are
-     * lossy: 65536 sits ON the floor (2048 groups, % 3 = 2), then 2048 x 2048 / 2049 / 2050 rows
-     * (groups % 3 = 2, 0, 1) and the ceiling (655360 groups, % 3 = 1), and 2048 rows again. */
-    const std::vector<int64_t> sizes = { 4194304, 32768, 65536, 4196352, 65544, 4198400, 20971520,
-                                         4194304 };
+    /* 32768 and 65504 are under the 128 KiB floor and 65544 is not whole groups (at four ranks,
+     * not whole SHARD groups -- the 4-rank wire tiles numel by 128): all exact. 65536 sits ON
+     * the 128 KiB floor; 131040/131072/131104 alternate across kArFenceFromElems = 131072 across
+     * three slot-reuse rounds (distinct inputs per round); then 2048 x 2049 / 2050 rows and the
+     * ceiling (655360 groups). */
+    const std::vector<int64_t> sizes = {
+        4194304, 32768, 65504, 65536, 65544,
+        131040, 131072, 131104,
+        131040, 131072, 131104,
+        131040, 131072, 131104,
+        4196352, 4198400, 20971520, 4194304
+    };
     /* The wire's tile: at three any whole group of 32 goes lossy (the 3-rank entry only asks
      * numel % 32 == 0); at four the shard must be whole groups too, so the fallback rule is
      * numel % (32 * 4) == 0 (r2d_rad_ar_twoshot_4rank_ti8). */
@@ -34905,39 +34927,46 @@ static void ar_wide_ti8(const Plugin& pl, const std::vector<int>& devs, const ch
     if (!up) return;
     ok((nm + " launches").c_str(), ran, "init/launch rc " + rcs);
     if (ran) {
+        /* Four-rank P2P raises its ti8 floor to 393216 B (196608 bf16 elems) to keep smaller
+         * messages on the hybrid shared-host-mailbox exact path (r2d_ar_entry.hip). */
+        const int64_t floor_bytes = (world == 4 && !std::strstr(name, "_host")) ? 393216 : 131072;
         for (size_t k = 0; k < sizes.size(); ++k) {
             const int64_t n = sizes[k];
-            const bool lossy = n * 2 >= 131072 && n % tile == 0;
+            const bool lossy = n * 2 >= floor_bytes && n % tile == 0;
             int64_t diff_ranks = 0, inexact = 0;
             double se = 0.0, sx = 0.0, worst = 0.0;
             for (int64_t i = 0; i < n; ++i) {
                 const uint16_t g0 = t[0].out[k][(size_t)i];
                 for (int r = 1; r < world; ++r) if (t[(size_t)r].out[k][(size_t)i] != g0) ++diff_ranks;
                 float acc = 0.0f;
-                for (int r = 0; r < world; ++r) acc += h_bf16(h_to_bf16(ar_ti8_value(r, i)));
+                for (int r = 0; r < world; ++r) acc += h_bf16(h_to_bf16(ar_ti8_value(r, i, (int)k)));
                 const double e = (double)h_bf16(g0) - (double)acc;
-                if (!lossy && g0 != h_to_bf16(acc)) ++inexact;
+                if (g0 != h_to_bf16(acc)) ++inexact;
                 se += e * e; sx += (double)acc * acc;
                 const double rel = std::fabs(e) / (std::fabs((double)acc) + 1.0);
                 if (rel > worst) worst = rel;
             }
             const double rrms = sx > 0 ? std::sqrt(se / sx) : 0.0;
-            const std::string what = nm + " numel " + std::to_string(n) + " (" +
+            const std::string what = nm + " round " + std::to_string(k) + " numel " +
+                                     std::to_string(n) + " (" +
                                      std::to_string(n / 32) + " groups, % " +
                                      std::to_string(world) + " = " +
                                      std::to_string((n / 32) % world) + ")";
             ok((what + ": every rank holds the same bytes").c_str(), diff_ranks == 0,
                std::to_string(diff_ranks) + " elements differ between ranks");
             if (!lossy) {
+                std::printf("        %s [transport=exact]: inexact %lld\n",
+                            what.c_str(), (long long)inexact);
                 ok((what + ": declined by the wire, so the exact fold, bit for bit").c_str(),
                    inexact == 0, std::to_string(inexact) + " elements not the exact fold");
             } else {
-                char d[160];
-                std::snprintf(d, sizeof(d), "relative RMS %.4f%%, worst |err|/(|sum|+1) %.4f",
-                              rrms * 100.0, worst);
+                char d[192];
+                std::snprintf(d, sizeof(d),
+                              "transport=ti8, inexact %lld/%lld, relative RMS %.4f%%, worst |err|/(|sum|+1) %.4f",
+                              (long long)inexact, (long long)n, rrms * 100.0, worst);
                 std::printf("        %s: %s\n", what.c_str(), d);
-                ok((what + ": within the int8 wire's error of the fp32 sum (relative RMS < 1%)").c_str(),
-                   rrms < 0.01, d);
+                ok((what + ": within the int8 wire's error of the fp32 sum (relative RMS < 1%, quantized)").c_str(),
+                   rrms < 0.01 && inexact > 0, d);
             }
         }
     }
@@ -40590,6 +40619,80 @@ static void run_isolated(const Plugin&, const char*, const char*) {
 }
 #endif
 
+#ifdef RAD_HAVE_HIP
+/* Opt-in physical 8-card regression (--phys8 or R2D_SELFTEST_PHYS8=1): requires 8 distinct
+ * gfx103x PCI devices and all 56 directed P2P pairs enabled, never falling back to shared-card. */
+static void phys8_regression(const Plugin& pl) {
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess) count = 0;
+    std::vector<int> devs;
+    std::vector<std::string> buses;
+    for (int d = 0; d < count; ++d) {
+        hipDeviceProp_t p{};
+        if (hipGetDeviceProperties(&p, d) == hipSuccess && st_r2d_arch(p.gcnArchName)) {
+            char bus[64] = {};
+            hip_ck(hipDeviceGetPCIBusId(bus, sizeof(bus), d), "hipDeviceGetPCIBusId", __LINE__);
+            devs.push_back(d);
+            buses.emplace_back(bus);
+        }
+    }
+    std::printf("phys8: found %zu gfx103x device(s)\n", devs.size());
+    for (size_t i = 0; i < devs.size(); ++i)
+        std::printf("  dev %d -> PCI %s\n", devs[i], buses[i].c_str());
+
+    if (devs.size() < 8) {
+        ok("phys8 topology (8 distinct gfx103x PCI devices + 56/56 directed P2P pairs)", false,
+           "found " + std::to_string(devs.size()) + " gfx103x device(s), need 8");
+        return;
+    }
+    std::vector<int> devs8(devs.begin(), devs.begin() + 8);
+    std::set<std::string> uniq_bus(buses.begin(), buses.begin() + 8);
+    if (uniq_bus.size() != 8) {
+        ok("phys8 topology (8 distinct gfx103x PCI devices + 56/56 directed P2P pairs)", false,
+           "only " + std::to_string(uniq_bus.size()) + " distinct PCI bus IDs");
+        return;
+    }
+    int p2p_ok = 0;
+    std::string p2p_fail;
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 8; ++j) {
+            if (i == j) continue;
+            int can = 0;
+            hip_ck(hipDeviceCanAccessPeer(&can, devs8[(size_t)i], devs8[(size_t)j]),
+                   "hipDeviceCanAccessPeer", __LINE__);
+            if (can == 1) ++p2p_ok;
+            else if (p2p_fail.empty())
+                p2p_fail = "dev " + std::to_string(devs8[(size_t)i]) + " -> dev " +
+                           std::to_string(devs8[(size_t)j]) + " has no peer access";
+        }
+    }
+    if (p2p_ok != 56) {
+        ok("phys8 topology (8 distinct gfx103x PCI devices + 56/56 directed P2P pairs)", false,
+           std::to_string(p2p_ok) + "/56 directed P2P pairs (" + p2p_fail + ")");
+        return;
+    }
+    ok("phys8 topology (8 distinct gfx103x PCI devices + 56/56 directed P2P pairs)", true);
+
+    for (const char* base : { "ar_oneshot_8rank_exact", "ar_twoshot_8rank_exact",
+                              "ar_twoshot_8rank_ti8", "ar_gather_8rank" }) {
+        for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
+            std::printf("\nphys8  %s\n", n.c_str());
+            if (std::strstr(base, "gather")) {
+                gather_wide_rank(pl, devs8, n.c_str(), 8);
+            } else if (std::strstr(base, "ti8")) {
+                ar_wide_ti8(pl, devs8, n.c_str(), 8);
+            } else if (std::strstr(base, "twoshot")) {
+                ar_wide_pattern(pl, devs8, n.c_str(), 8);
+                ar_wide_weighted(pl, devs8, n.c_str());
+            } else {
+                ar_wide_rank(pl, devs8, n.c_str(), 8);
+                ar_wide_pattern(pl, devs8, n.c_str(), 8);
+            }
+        }
+    }
+}
+#endif
+
 /* ------------------------------------------------------------------ main */
 
 static void usage(void) {
@@ -40680,6 +40783,8 @@ static void usage(void) {
                 "             per-block stamps on, and every rank's push, waits, steps and tail\n"
                 "             are printed. R2D_SELFTEST_ONE_CARD=1 runs the eight ranks on\n"
                 "             one card, here and in the eight-rank exact all-reduces' cases.\n"
+                "  --phys8:  require 8 distinct gfx103x PCI devices and 56/56 directed P2P pairs\n"
+                "             (also R2D_SELFTEST_PHYS8=1) and run all 8-rank collective rows.\n"
                 "  --perfmxf8 M [iters] [experts] [top_k] [skew]:  the same at the FP8 experts with f32\n"
                 "             block scales (moe_gemm_fp8a8_f32scale, GLM's MTP layer).\n"
                 "  --perfmhcpre M [iters]:  mhc_pre (whole, partials alone, finish alone) and\n"
@@ -40738,6 +40843,7 @@ int main(int argc, char** argv) {
     long long sop_m = 0, sop_k = 0;
     int sop_it = 2000;
     long long qsa_ctx = 0, qsa_m = 4, dsa_ctx = 0, dsa_m = 6;
+    bool phys8 = st_phys8_env();
     int dsa_it = 100;
     long long mla_m = 0, mla_blocks = 0, mla_heads = 0;
     int mla_it = 20;
@@ -40949,6 +41055,8 @@ int main(int argc, char** argv) {
                     return 2;
                 }
             }
+        } else if (!std::strcmp(argv[i], "--phys8")) {
+            phys8 = true;
         } else if (!std::strcmp(argv[i], "--perfar8")) {
             /* The eight-rank exact all-reduce rows timed; numel 0 runs the default sizes. */
             if (i + 1 >= argc) { usage(); return 2; }
@@ -41344,6 +41452,19 @@ int main(int argc, char** argv) {
 #endif
         std::printf("\n%d failure(s), %d skipped\n", g_fail, g_skip);
         return g_fail;
+    }
+
+    if (phys8) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        phys8_regression(pl);
+        dfree_all();
+#else
+        ok("phys8 topology (8 distinct gfx103x PCI devices + 56/56 directed P2P pairs)", false,
+           "built without HIP");
+#endif
+        std::printf("\n%d failure(s), %d skipped\n", g_fail, g_skip);
+        return g_fail ? 1 : 0;
     }
 
     /* The child: one row, no catalogue or static checks, and an exit code for the parent, since
