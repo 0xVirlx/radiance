@@ -4359,6 +4359,7 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     const int64_t nq = !std::strcmp(geom, "gqa12") ? 12
                      : (!std::strcmp(geom, "gqa8") || !std::strcmp(geom, "gqa8_bs4")) ? 8
                      : !std::strcmp(geom, "gqa4_bs4") ? 4
+                     : !std::strcmp(geom, "gqa3_bs4") ? 3
                      : !std::strcmp(geom, "gqa2_bs4") ? 2 : 6;
     /* gqa 8 is the int8 cache's 16-token-page geometry (Qwen3.6-35B-A3B). */
     const int64_t nkv = 1, hd = 256, bs = !std::strcmp(geom, "gqa8") ? 16 : 4, nb = 96;
@@ -33057,441 +33058,6 @@ static void moe16_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, int
     }
 }
 
-/* ------------------------------------------------------------------ the two-rank all-reduce */
-
-struct ArThread {
-    const RadKernelInfo* row;
-    int rank, dev;
-    int64_t numel;
-    void* inst = nullptr;
-    int rc_init = RAD_E_STATE, rc_launch = RAD_E_STATE;
-    std::vector<float> out;
-    /* The all-gather row width in elements: 0 is plain concatenation, otherwise the
-     * row-interleaved placement the vocab-parallel sampler needs. */
-    int64_t row_elems = 0;
-    /* Ranks in the collective: 2, or 3 for the wide family at a width that is not a power of
-     * two. */
-    int world = 2;
-    /* The all-gather's output row pitch in elements, 0 for a tight [rows][world][row]; more lands
-     * the gathered rows in the leading columns of a wider buffer. */
-    int64_t pitch = 0;
-    /* Its input row pitch, 0 for tight rows; more reads each row's first `row_elems` out of a wider
-     * row whose other columns hold junk. */
-    int64_t spitch = 0;
-};
-
-static void ar_worker(ArThread* t) {
-    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
-    std::vector<RadParam> ps = {
-        PI("world_size", t->world), PI("numel", t->numel), PS("dtype", "fp32"), PI("exact", 1),
-    };
-    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
-    if (t->rc_init != RAD_OK) return;
-
-    void* in = nullptr;
-    void* out = nullptr;
-    if (hipMalloc(&in, (size_t)t->numel * 4) != hipSuccess) { t->rc_launch = RAD_E_NOMEM; return; }
-    if (hipMalloc(&out, (size_t)t->numel * 4) != hipSuccess) { t->rc_launch = RAD_E_NOMEM; return; }
-    std::vector<float> h((size_t)t->numel, (float)(t->rank + 1));
-    st_memcpy(in, h.data(), h.size() * 4, hipMemcpyHostToDevice);
-    st_memset(out, 0, (size_t)t->numel * 4);
-
-    RadTensor ts[2] = { T(in, RAD_F32, { t->numel }), T(out, RAD_F32, { t->numel }) };
-    RadArgs a;
-    std::memset(&a, 0, sizeof(a));
-    a.t = ts; a.n_t = 2;
-    a.p = ps.data(); a.n_p = (int)ps.size();
-    a.instance = t->inst;
-    a.rank = t->rank;
-    a.world_size = t->world;
-    t->rc_launch = t->row->launch(&a, nullptr);
-    st_stream_sync(nullptr);
-
-    t->out.assign((size_t)t->numel, 0.0f);
-    st_memcpy(t->out.data(), out, t->out.size() * 4, hipMemcpyDeviceToHost);
-    st_free(in);
-    st_free(out);
-}
-
-static void ar_two_rank(const Plugin& pl, const std::vector<int>& devs, const char* name) {
-    const RadKernelInfo* row = find(pl, name);
-    if (!row) { ok(name, false, "row absent"); return; }
-    if (devs.size() < 2) { skip(name, "fewer than two gfx103x cards"); return; }
-
-    /* 8192 fp32 elements: whole 16-byte pushes, small enough to exercise the handshake rather
-     * than the link. */
-    const int64_t numel = 8192;
-    ArThread a{ row, 0, devs[0], numel }, b{ row, 1, devs[1], numel };
-    std::thread ta(ar_worker, &a), tb(ar_worker, &b);
-    ta.join();
-    tb.join();
-
-    ok("2-rank all-reduce init (peer rendezvous)",
-       a.rc_init == RAD_OK && b.rc_init == RAD_OK,
-       "rc " + std::to_string(a.rc_init) + "/" + std::to_string(b.rc_init));
-    if (a.rc_init != RAD_OK || b.rc_init != RAD_OK) return;
-    ok("2-rank all-reduce launch",
-       a.rc_launch == RAD_OK && b.rc_launch == RAD_OK,
-       "rc " + std::to_string(a.rc_launch) + "/" + std::to_string(b.rc_launch));
-
-    int64_t bad = 0;
-    for (int64_t i = 0; i < numel; ++i) {
-        if (a.out[(size_t)i] != 3.0f) ++bad;
-        if (b.out[(size_t)i] != 3.0f) ++bad;
-    }
-    ok("2-rank all-reduce sums 1 + 2 == 3 on both ranks, bit for bit", bad == 0,
-       std::to_string(bad) + " elements wrong");
-
-    if (row->fini) { row->fini(a.inst); row->fini(b.inst); }
-    ok("2-rank all-reduce fini ran", true);
-}
-
-/* ------------------------------------------------------------------ changing block counts */
-/* Back-to-back all-reduces on one instance at different block counts. The block count follows the
- * message, so ops sharing an instance run different grids, and consecutive launches must alternate
- * scratch slots as a whole (per-block slots would let one launch push into bytes the previous one
- * is still reducing; r2d_ar_seq.h). Nothing synchronises between launches and each has its own
- * values and output, so a shared slot shows as a wrong sum and a counter mismatch as a hang. The
- * sizes give 11, 4 and 7 blocks under the default block rule. */
-static const int64_t kArSweepNumel[] = { 65536, 8192, 40000, 65536, 12000, 24576, 65536, 8192 };
-constexpr int kArSweepN = (int)(sizeof(kArSweepNumel) / sizeof(kArSweepNumel[0]));
-/* Rounds of the sweep with new values each, so every slot is reused many times; a reader served a
- * slot's previous contents (a stale cached line, a flag seen before its bytes) yields a wrong sum,
- * since every launch's value is distinct. */
-constexpr int kArSweepRounds = 32;
-
-struct ArSweep {
-    const RadKernelInfo* row;
-    int rank, dev;
-    void* inst = nullptr;
-    int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
-    int64_t bad = 0;
-    int world = 2;
-};
-
-static void ar_sweep_worker(ArSweep* t) {
-    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
-    int64_t most = 0;
-    for (int64_t n : kArSweepNumel) most = n > most ? n : most;
-    std::vector<RadParam> ps = {
-        PI("world_size", t->world), PI("numel", most), PS("dtype", "fp32"), PI("exact", 1),
-    };
-    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
-    if (t->rc_init != RAD_OK) return;
-    /* Rank r contributes (r + 1) * v, so a launch with value v sums to (1 + 2 + .. + world) * v. */
-    const float tri = (float)(t->world * (t->world + 1) / 2);
-
-    void* in[kArSweepN] = {};
-    void* out[kArSweepN] = {};
-    for (int j = 0; j < kArSweepN; ++j) {
-        const size_t bytes = (size_t)kArSweepNumel[j] * 4;
-        if (hipMalloc(&in[j], bytes) != hipSuccess || hipMalloc(&out[j], bytes) != hipSuccess) {
-            t->rc_launch = RAD_E_NOMEM;
-            return;
-        }
-    }
-    for (int round = 0; round < kArSweepRounds && t->rc_launch == RAD_OK; ++round) {
-        for (int j = 0; j < kArSweepN; ++j) {
-            const size_t bytes = (size_t)kArSweepNumel[j] * 4;
-            const float v = (float)(round * kArSweepN + j + 1);
-            std::vector<float> h((size_t)kArSweepNumel[j], (float)(t->rank + 1) * v);
-            st_memcpy(in[j], h.data(), bytes, hipMemcpyHostToDevice);
-            st_memset(out[j], 0, bytes);
-        }
-        for (int j = 0; j < kArSweepN && t->rc_launch == RAD_OK; ++j) {
-            RadTensor ts[2] = { T(in[j], RAD_F32, { kArSweepNumel[j] }),
-                                T(out[j], RAD_F32, { kArSweepNumel[j] }) };
-            RadArgs a;
-            std::memset(&a, 0, sizeof(a));
-            a.t = ts; a.n_t = 2;
-            a.p = ps.data(); a.n_p = (int)ps.size();
-            a.instance = t->inst;
-            a.rank = t->rank;
-            a.world_size = t->world;
-            t->rc_launch = t->row->launch(&a, nullptr);
-        }
-        st_stream_sync(nullptr);
-        for (int j = 0; j < kArSweepN; ++j) {
-            const float v = (float)(round * kArSweepN + j + 1);
-            std::vector<float> h((size_t)kArSweepNumel[j]);
-            st_memcpy(h.data(), out[j], h.size() * 4, hipMemcpyDeviceToHost);
-            for (float x : h) if (x != tri * v) ++t->bad;
-        }
-    }
-    for (int j = 0; j < kArSweepN; ++j) {
-        st_free(in[j]);
-        st_free(out[j]);
-    }
-}
-
-static void ar_two_rank_sweep(const Plugin& pl, const std::vector<int>& devs, const char* name) {
-    const RadKernelInfo* row = find(pl, name);
-    if (!row) { ok(name, false, "row absent"); return; }
-    if (devs.size() < 2) { skip(name, "fewer than two gfx103x cards"); return; }
-    ArSweep a{ row, 0, devs[0] }, b{ row, 1, devs[1] };
-    std::thread ta(ar_sweep_worker, &a), tb(ar_sweep_worker, &b);
-    ta.join();
-    tb.join();
-    ok("2-rank all-reduce init at the widest message",
-       a.rc_init == RAD_OK && b.rc_init == RAD_OK,
-       "rc " + std::to_string(a.rc_init) + "/" + std::to_string(b.rc_init));
-    if (a.rc_init != RAD_OK || b.rc_init != RAD_OK) return;
-    ok("2-rank all-reduce, 32 rounds of launches back to back at changing block counts, every "
-       "sum exact on both ranks",
-       a.rc_launch == RAD_OK && b.rc_launch == RAD_OK && a.bad == 0 && b.bad == 0,
-       "rc " + std::to_string(a.rc_launch) + "/" + std::to_string(b.rc_launch) + ", " +
-       std::to_string(a.bad + b.bad) + " elements wrong");
-    if (row->fini) { row->fini(a.inst); row->fini(b.inst); }
-}
-
-/* Every peer push landing after its flag (the kernel's test mode, r2d_ar_late_push_pin): a push
- * over PCIe P2P sometimes lands a microsecond or more after the release flag that follows it, so a
- * reader that trusted the flag would sum the slot's previous contents. The push check
- * (r2d_ar_seq.h) makes the reader wait for the bytes; here every launch of the sweep needs it. */
-static void ar_two_rank_late(const Plugin& pl, const std::vector<int>& devs, const char* name) {
-    const RadKernelInfo* row = find(pl, name);
-    if (!row) { ok(name, false, "row absent"); return; }
-    if (devs.size() < 2) { skip(name, "fewer than two gfx103x cards"); return; }
-    if (hook_stubbed("r2d_ar_late_push_pin")) {
-        skip(name, "the plugin stubs r2d_ar_late_push_pin: nothing would land late");
-        return;
-    }
-    pl.pin_late_push(1);
-    ArSweep a{ row, 0, devs[0] }, b{ row, 1, devs[1] };
-    std::thread ta(ar_sweep_worker, &a), tb(ar_sweep_worker, &b);
-    ta.join();
-    tb.join();
-    pl.pin_late_push(0);
-    ok("2-rank all-reduce init, pushes landing after their flags",
-       a.rc_init == RAD_OK && b.rc_init == RAD_OK,
-       "rc " + std::to_string(a.rc_init) + "/" + std::to_string(b.rc_init));
-    if (a.rc_init != RAD_OK || b.rc_init != RAD_OK) return;
-    ok("2-rank all-reduce, every push landing ~20 us after its flag, 32 rounds, every sum exact on "
-       "both ranks",
-       a.rc_launch == RAD_OK && b.rc_launch == RAD_OK && a.bad == 0 && b.bad == 0,
-       "rc " + std::to_string(a.rc_launch) + "/" + std::to_string(b.rc_launch) + ", " +
-       std::to_string(a.bad + b.bad) + " elements wrong");
-    if (row->fini) { row->fini(a.inst); row->fini(b.inst); }
-}
-
-/* ------------------------------------------------------------------ the two-rank all-gather */
-/* The payload is what the vocab-parallel sampler gathers: (u32 global token id, f32 logit) pairs.
- * A token id's bit pattern read as f32 is a denormal, so an all-gather emulated by an all-reduce
- * over zero-padded planes would flush ids to zero where denormals flush. This checks the bytes on
- * both ranks, for both halves. */
-static void gather_worker(ArThread* t) {
-    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
-    std::vector<RadParam> ps = {
-        PI("world_size", t->world), PI("numel", t->numel), PS("dtype", "f32"),
-    };
-    if (t->row_elems > 0) ps.push_back(PI("row", t->row_elems));
-    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
-    if (t->rc_init != RAD_OK) return;
-
-    void* in = nullptr;
-    void* out = nullptr;
-    const int64_t rows = t->pitch > 0 ? t->numel / t->row_elems : 0;
-    const int64_t out_n = t->pitch > 0 ? rows * t->pitch : t->numel * t->world;
-    if (hipMalloc(&in, (size_t)t->numel * 4) != hipSuccess) { t->rc_launch = RAD_E_NOMEM; return; }
-    if (hipMalloc(&out, (size_t)out_n * 4) != hipSuccess) { t->rc_launch = RAD_E_NOMEM; return; }
-
-    std::vector<uint32_t> h((size_t)t->numel);
-    for (int64_t i = 0; i < t->numel; i += 2) {
-        h[(size_t)i] = (uint32_t)(t->rank * 124160 + (int)i + 1);          /* a real token id */
-        const float v = (float)(t->rank + 1) * 0.5f + (float)i;            /* its logit */
-        std::memcpy(&h[(size_t)i + 1], &v, 4);
-    }
-    if (t->spitch > 0) {   /* each row's contribution at the front of a wider row of junk */
-        const int64_t srows = t->numel / t->row_elems;
-        std::vector<uint32_t> hp((size_t)(srows * t->spitch), 0xCDCDCDCDu);
-        for (int64_t m = 0; m < srows; ++m)
-            std::memcpy(&hp[(size_t)(m * t->spitch)], &h[(size_t)(m * t->row_elems)],
-                        (size_t)t->row_elems * 4);
-        st_free(in);
-        if (hipMalloc(&in, hp.size() * 4) != hipSuccess) { t->rc_launch = RAD_E_NOMEM; return; }
-        st_memcpy(in, hp.data(), hp.size() * 4, hipMemcpyHostToDevice);
-    } else {
-        st_memcpy(in, h.data(), h.size() * 4, hipMemcpyHostToDevice);
-    }
-    st_memset(out, 0xAB, (size_t)out_n * 4);   /* marks untouched slices */
-
-    RadTensor ts[2] = { T(in, RAD_F32, { t->numel }), T(out, RAD_F32, { t->numel * t->world }) };
-    if (t->pitch > 0) {   /* [rows][world * row], the leading columns of rows `pitch` apart */
-        ts[1] = T(out, RAD_F32, { rows, t->world * t->row_elems });
-        ts[1].stride[0] = t->pitch;
-    }
-    if (t->spitch > 0) {  /* [rows][row], read `spitch` apart */
-        ts[0] = T(in, RAD_F32, { t->numel / t->row_elems, t->row_elems });
-        ts[0].stride[0] = t->spitch;
-    }
-    RadArgs a;
-    std::memset(&a, 0, sizeof(a));
-    a.t = ts; a.n_t = 2;
-    a.p = ps.data(); a.n_p = (int)ps.size();
-    a.instance = t->inst;
-    a.rank = t->rank;
-    a.world_size = t->world;
-    t->rc_launch = t->row->launch(&a, nullptr);
-    st_stream_sync(nullptr);
-
-    t->out.assign((size_t)out_n, 0.0f);
-    st_memcpy(t->out.data(), out, t->out.size() * 4, hipMemcpyDeviceToHost);
-    st_free(in);
-    st_free(out);
-}
-
-static void gather_two_rank(const Plugin& pl, const std::vector<int>& devs, const char* name) {
-    const RadKernelInfo* row = find(pl, name);
-    if (!row) { ok(name, false, "row absent"); return; }
-    if (devs.size() < 2) { skip(name, "fewer than two gfx103x cards"); return; }
-
-    const int64_t numel = 8192;   /* the sampler's own message at 4 rows and 1024 candidates */
-    ArThread a{ row, 0, devs[0], numel }, b{ row, 1, devs[1], numel };
-    std::thread ta(gather_worker, &a), tb(gather_worker, &b);
-    ta.join();
-    tb.join();
-
-    ok("2-rank all-gather init (peer rendezvous)",
-       a.rc_init == RAD_OK && b.rc_init == RAD_OK,
-       "rc " + std::to_string(a.rc_init) + "/" + std::to_string(b.rc_init));
-    if (a.rc_init != RAD_OK || b.rc_init != RAD_OK) return;
-    ok("2-rank all-gather launch",
-       a.rc_launch == RAD_OK && b.rc_launch == RAD_OK,
-       "rc " + std::to_string(a.rc_launch) + "/" + std::to_string(b.rc_launch));
-
-    /* What each rank sent, rebuilt on the host rather than read from the device. */
-    auto sent = [](int rank, int64_t i) -> uint32_t {
-        if ((i & 1) == 0) return (uint32_t)(rank * 124160 + (int)i + 1);
-        uint32_t u; const float v = (float)(rank + 1) * 0.5f + (float)(i - 1);
-        std::memcpy(&u, &v, 4);
-        return u;
-    };
-    int64_t bad = 0, bad_id = 0;
-    for (const ArThread* t : { &a, &b }) {
-        for (int r = 0; r < 2; ++r) {
-            for (int64_t i = 0; i < numel; ++i) {
-                uint32_t got;
-                std::memcpy(&got, &t->out[(size_t)(r * numel + i)], 4);
-                if (got == sent(r, i)) continue;
-                ++bad;
-                if ((i & 1) == 0) ++bad_id;
-            }
-        }
-    }
-    ok("2-rank all-gather places both ranks' bytes on both ranks, bit for bit", bad == 0,
-       std::to_string(bad) + " words wrong, " + std::to_string(bad_id) + " of them token ids");
-
-    if (row->fini) { row->fini(a.inst); row->fini(b.inst); }
-
-    /* The row-interleaved placement the sampler uses: input [rows][row], output [rows][2][row],
-     * rank 1's row m directly after rank 0's. A concatenating gather passes the check above and
-     * fails this one. */
-    const int64_t rowe = 2048;                     /* 4 rows of 1024 (id, logit) pairs */
-    ArThread c{ row, 0, devs[0], numel }, d{ row, 1, devs[1], numel };
-    c.row_elems = d.row_elems = rowe;
-    std::thread tc(gather_worker, &c), td(gather_worker, &d);
-    tc.join();
-    td.join();
-    if (c.rc_init != RAD_OK || d.rc_init != RAD_OK || c.rc_launch != RAD_OK ||
-        d.rc_launch != RAD_OK) {
-        ok("2-rank all-gather, row-interleaved", false,
-           "rc " + std::to_string(c.rc_init) + "/" + std::to_string(d.rc_init) + " init, " +
-           std::to_string(c.rc_launch) + "/" + std::to_string(d.rc_launch) + " launch");
-        return;
-    }
-    const int64_t nrows = numel / rowe;
-    bad = bad_id = 0;
-    for (const ArThread* t : { &c, &d }) {
-        for (int64_t m = 0; m < nrows; ++m) {
-            for (int r = 0; r < 2; ++r) {
-                for (int64_t j = 0; j < rowe; ++j) {
-                    uint32_t got;
-                    std::memcpy(&got, &t->out[(size_t)(m * 2 * rowe + r * rowe + j)], 4);
-                    if (got == sent(r, m * rowe + j)) continue;
-                    ++bad;
-                    if ((j & 1) == 0) ++bad_id;
-                }
-            }
-        }
-    }
-    ok("2-rank all-gather interleaves by row, so one row carries both ranks", bad == 0,
-       std::to_string(bad) + " words wrong, " + std::to_string(bad_id) + " of them token ids");
-
-    if (row->fini) { row->fini(c.inst); row->fini(d.inst); }
-    ok("2-rank all-gather fini ran", true);
-}
-
-/* ------------------------------------------------------------------ the wide (3/4/8-rank) family */
-/* The wide kernels are templated on the world size; these cases run them at 3, 4 and 8 ranks (4
- * is the TP4 width, 8 the TP8 one). Checked: a rendezvous of `world`, a sum of 1 + 2 + .. + world
- * on every rank bit for bit, slot parity surviving a block-count sweep, and the gather placing
- * every slice in both layouts. Skipped on fewer cards than the width, with the width named in the
- * skip. */
-static void ar_wide_rank(const Plugin& pl, const std::vector<int>& devs, const char* name,
-                         int world) {
-    const RadKernelInfo* row = find(pl, name);
-    if (!row) { ok(name, false, "row absent"); return; }
-    if ((int)devs.size() < world) {
-        skip(name, (std::string("needs ") + std::to_string(world) + " gfx103x cards").c_str());
-        return;
-    }
-    const int64_t numel = 8192;
-    const std::string w = std::to_string(world);
-    std::vector<ArThread> t;
-    std::vector<std::thread> th;
-    for (int r = 0; r < world; ++r) t.push_back(ArThread{ row, r, devs[(size_t)r], numel });
-    for (int r = 0; r < world; ++r) { t[(size_t)r].world = world; th.emplace_back(ar_worker, &t[(size_t)r]); }
-    for (std::thread& x : th) x.join();
-    bool up = true;
-    std::string rcs;
-    for (const ArThread& a : t) { up = up && a.rc_init == RAD_OK; rcs += std::to_string(a.rc_init) + "/"; }
-    ok((w + "-rank all-reduce init (peer rendezvous)").c_str(), up, rcs);
-    if (!up) return;
-    up = true; rcs.clear();
-    for (const ArThread& a : t) { up = up && a.rc_launch == RAD_OK; rcs += std::to_string(a.rc_launch) + "/"; }
-    ok((w + "-rank all-reduce launch").c_str(), up, rcs);
-    /* Rank r contributes (r + 1), so the fold is the triangular number -- 6 at three, 10 at four. */
-    const float want = (float)(world * (world + 1) / 2);
-    int64_t bad = 0;
-    for (const ArThread& a : t)
-        for (int64_t i = 0; i < numel; ++i) if (a.out[(size_t)i] != want) ++bad;
-    ok((w + "-rank all-reduce sums 1 + 2 + .. + " + w + " == " + std::to_string((int)want) +
-        " on every rank, bit for bit").c_str(), bad == 0,
-       std::to_string(bad) + " elements wrong");
-    if (row->fini) for (ArThread& a : t) row->fini(a.inst);
-    ok((w + "-rank all-reduce fini ran").c_str(), true);
-
-    /* Block counts that change launch to launch on one instance: the wide family takes its slot
-     * parity from the shared counters exactly as the pair does, and this is the check that it
-     * does so at a width whose flag array is [block][world]. */
-    std::vector<ArSweep> s;
-    std::vector<std::thread> sh2;
-    for (int r = 0; r < world; ++r) s.push_back(ArSweep{ row, r, devs[(size_t)r] });
-    for (int r = 0; r < world; ++r) { s[(size_t)r].world = world; sh2.emplace_back(ar_sweep_worker, &s[(size_t)r]); }
-    for (std::thread& x : sh2) x.join();
-    up = true; rcs.clear();
-    int64_t bad2 = 0;
-    for (const ArSweep& a : s) {
-        up = up && a.rc_init == RAD_OK && a.rc_launch == RAD_OK;
-        bad2 += a.bad;
-        rcs += std::to_string(a.rc_init) + "/" + std::to_string(a.rc_launch) + " ";
-    }
-    ok((w + "-rank all-reduce, 32 rounds of eight launches at changing block counts on one "
-        "instance").c_str(),
-       up && bad2 == 0,
-       up ? std::to_string(bad2) + " elements wrong" : "init/launch rc " + rcs);
-    if (row->fini) for (ArSweep& a : s) if (a.inst) row->fini(a.inst);
-}
-
-/* The three-rank all-reduce rows, at the sizes that select the two-shot and sizes that do not
- * divide.
- *
- * Every element has its own value, so a word reduced by the wrong owner, gathered from the wrong
- * slot or dropped at a short shard's end shows at a known index. The sizes walk the uneven split
- * (words % 3 of 0, 1 and 2) from 16 words to past 20971520, in place and once out of place, back
- * to back on one instance (slot parity, changing block counts). The oracle is the kernel's fold:
- * fp32 in ascending rank order, rounded once, bit for bit; it is also the one-shot's answer, so
- * the band edge between the rows changes no bits. */
 /* A barrier for the threads that play the ranks. */
 class StBarrier {
 public:
@@ -33626,21 +33192,584 @@ static long long st_ar_nb_for_shard(long long shard16, int max_nb) {
  * time-slices nothing: a rank whose kernel is not dispatched never publishes its flag. So a world
  * wider than that limit returns no devices, and the caller's own "fewer than `world` cards" gate
  * skips the case with this line above it, instead of hanging on the first launch. */
+static bool st_has_shared_dev(const std::vector<int>& devs, int world) {
+    for (int i = 0; i < world && i < (int)devs.size(); ++i)
+        for (int j = i + 1; j < world && j < (int)devs.size(); ++j)
+            if (devs[(size_t)i] == devs[(size_t)j]) return true;
+    return false;
+}
+
+static int st_max_ranks_per_card(const std::vector<int>& devs, int world) {
+    int mx = 1;
+    for (int i = 0; i < world && i < (int)devs.size(); ++i) {
+        int c = 0;
+        for (int j = 0; j < world && j < (int)devs.size(); ++j)
+            if (devs[(size_t)j] == devs[(size_t)i]) ++c;
+        if (c > mx) mx = c;
+    }
+    return mx;
+}
+
 static std::vector<int> st_world_devs(const std::vector<int>& devs, int world) {
     if ((int)devs.size() >= world || !st_one_card() || devs.empty()) return devs;
-    if (!st_shared_ranks_fit(world)) {
+    std::vector<int> dv((size_t)world);
+    for (int r = 0; r < world; ++r) dv[(size_t)r] = devs[(size_t)r % devs.size()];
+    const int per_card = st_max_ranks_per_card(dv, world);
+    if (!st_shared_ranks_fit(per_card)) {
         static bool said = false;
         if (!said) {
             said = true;
-            std::printf("shared card: %d ranks need %d kernels resident at once, the card runs \n"
+            std::printf("shared card: %d ranks need %d kernels resident at once per card, the card runs \n"
                         "%d (st_shared_max_kernels); the wider rows are skipped, not failed\n",
-                        world, world, st_shared_max_kernels());
+                        world, per_card, st_shared_max_kernels());
         }
         return std::vector<int>();
     }
-    return std::vector<int>((size_t)world, devs[0]);
+    return dv;
 }
 
+/* ------------------------------------------------------------------ the two-rank all-reduce */
+
+struct ArThread {
+    const RadKernelInfo* row;
+    int rank, dev;
+    int64_t numel;
+    void* inst = nullptr;
+    int rc_init = RAD_E_STATE, rc_launch = RAD_E_STATE;
+    std::vector<float> out;
+    /* The all-gather row width in elements: 0 is plain concatenation, otherwise the
+     * row-interleaved placement the vocab-parallel sampler needs. */
+    int64_t row_elems = 0;
+    /* Ranks in the collective: 2, or 3 for the wide family at a width that is not a power of
+     * two. */
+    int world = 2;
+    /* The all-gather's output row pitch in elements, 0 for a tight [rows][world][row]; more lands
+     * the gathered rows in the leading columns of a wider buffer. */
+    int64_t pitch = 0;
+    /* Its input row pitch, 0 for tight rows; more reads each row's first `row_elems` out of a wider
+     * row whose other columns hold junk. */
+    int64_t spitch = 0;
+    StBarrier* shared = nullptr;
+    int per_card = 1;
+};
+
+static void ar_worker(ArThread* t) {
+    hipStream_t st = nullptr;
+    if (st_set_device(t->dev) != hipSuccess ||
+        (t->shared && hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess)) {
+        t->rc_init = RAD_E_DEVICE;
+        if (t->shared) { t->shared->wait(); t->shared->wait(); }
+        return;
+    }
+    std::vector<RadParam> ps = {
+        PI("world_size", t->world), PI("numel", t->numel), PS("dtype", "fp32"), PI("exact", 1),
+    };
+    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
+    if (t->rc_init != RAD_OK) {
+        if (t->shared) { t->shared->wait(); t->shared->wait(); }
+        if (st) hip_ck(hipStreamDestroy(st), "hipStreamDestroy", __LINE__);
+        return;
+    }
+
+    void* in = nullptr;
+    void* out = nullptr;
+    if (hipMalloc(&in, (size_t)t->numel * 4) != hipSuccess ||
+        hipMalloc(&out, (size_t)t->numel * 4) != hipSuccess) {
+        t->rc_launch = RAD_E_NOMEM;
+        if (t->shared) { t->shared->wait(); t->shared->wait(); }
+        if (in) st_free(in);
+        if (out) st_free(out);
+        if (st) hip_ck(hipStreamDestroy(st), "hipStreamDestroy", __LINE__);
+        return;
+    }
+    if (t->shared) {
+        ps.push_back(PI("nblocks", st_shared_nblocks(t->per_card, 1024, 8)));
+        t->shared->wait();
+    }
+    std::vector<float> h((size_t)t->numel, (float)(t->rank + 1));
+    hip_ck(hipMemcpyAsync(in, h.data(), h.size() * 4, hipMemcpyHostToDevice, st), "hipMemcpyAsync", __LINE__);
+    hip_ck(hipMemsetAsync(out, 0, (size_t)t->numel * 4, st), "hipMemsetAsync", __LINE__);
+    st_stream_sync(st);
+
+    RadTensor ts[2] = { T(in, RAD_F32, { t->numel }), T(out, RAD_F32, { t->numel }) };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts; a.n_t = 2;
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.instance = t->inst;
+    a.rank = t->rank;
+    a.world_size = t->world;
+    t->rc_launch = t->row->launch(&a, st);
+    st_stream_sync(st);
+
+    t->out.assign((size_t)t->numel, 0.0f);
+    hip_ck(hipMemcpyAsync(t->out.data(), out, t->out.size() * 4, hipMemcpyDeviceToHost, st),
+           "hipMemcpyAsync", __LINE__);
+    st_stream_sync(st);
+    if (t->shared) t->shared->wait();
+    st_free(in);
+    st_free(out);
+    if (st) hip_ck(hipStreamDestroy(st), "hipStreamDestroy", __LINE__);
+}
+
+static void ar_two_rank(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    if (devs.size() < 2) { skip(name, "fewer than two gfx103x cards"); return; }
+
+    /* 8192 fp32 elements: whole 16-byte pushes, small enough to exercise the handshake rather
+     * than the link. */
+    const int64_t numel = 8192;
+    ArThread a{ row, 0, devs[0], numel }, b{ row, 1, devs[1], numel };
+    std::thread ta(ar_worker, &a), tb(ar_worker, &b);
+    ta.join();
+    tb.join();
+
+    ok("2-rank all-reduce init (peer rendezvous)",
+       a.rc_init == RAD_OK && b.rc_init == RAD_OK,
+       "rc " + std::to_string(a.rc_init) + "/" + std::to_string(b.rc_init));
+    if (a.rc_init != RAD_OK || b.rc_init != RAD_OK) return;
+    ok("2-rank all-reduce launch",
+       a.rc_launch == RAD_OK && b.rc_launch == RAD_OK,
+       "rc " + std::to_string(a.rc_launch) + "/" + std::to_string(b.rc_launch));
+
+    int64_t bad = 0;
+    for (int64_t i = 0; i < numel; ++i) {
+        if (a.out[(size_t)i] != 3.0f) ++bad;
+        if (b.out[(size_t)i] != 3.0f) ++bad;
+    }
+    ok("2-rank all-reduce sums 1 + 2 == 3 on both ranks, bit for bit", bad == 0,
+       std::to_string(bad) + " elements wrong");
+
+    if (row->fini) { row->fini(a.inst); row->fini(b.inst); }
+    ok("2-rank all-reduce fini ran", true);
+}
+
+/* ------------------------------------------------------------------ changing block counts */
+/* Back-to-back all-reduces on one instance at different block counts. The block count follows the
+ * message, so ops sharing an instance run different grids, and consecutive launches must alternate
+ * scratch slots as a whole (per-block slots would let one launch push into bytes the previous one
+ * is still reducing; r2d_ar_seq.h). Nothing synchronises between launches and each has its own
+ * values and output, so a shared slot shows as a wrong sum and a counter mismatch as a hang. The
+ * sizes give 11, 4 and 7 blocks under the default block rule. */
+static const int64_t kArSweepNumel[] = { 65536, 8192, 40000, 65536, 12000, 24576, 65536, 8192 };
+constexpr int kArSweepN = (int)(sizeof(kArSweepNumel) / sizeof(kArSweepNumel[0]));
+/* Rounds of the sweep with new values each, so every slot is reused many times; a reader served a
+ * slot's previous contents (a stale cached line, a flag seen before its bytes) yields a wrong sum,
+ * since every launch's value is distinct. */
+constexpr int kArSweepRounds = 32;
+
+struct ArSweep {
+    const RadKernelInfo* row;
+    int rank, dev;
+    void* inst = nullptr;
+    int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+    int64_t bad = 0;
+    int world = 2;
+    StBarrier* shared = nullptr;
+    int per_card = 1;
+};
+
+static void ar_sweep_worker(ArSweep* t) {
+    hipStream_t st = nullptr;
+    if (st_set_device(t->dev) != hipSuccess ||
+        (t->shared && hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess)) {
+        t->rc_init = RAD_E_DEVICE;
+    } else {
+        int64_t most = 0;
+        for (int64_t n : kArSweepNumel) most = n > most ? n : most;
+        std::vector<RadParam> ps = {
+            PI("world_size", t->world), PI("numel", most), PS("dtype", "fp32"), PI("exact", 1),
+        };
+        t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
+        /* Rank r contributes (r + 1) * v, so a launch with value v sums to (1 + 2 + .. + world) * v. */
+        const float tri = (float)(t->world * (t->world + 1) / 2);
+
+        void* in[kArSweepN] = {};
+        void* out[kArSweepN] = {};
+        if (t->rc_init == RAD_OK) {
+            for (int j = 0; j < kArSweepN; ++j) {
+                const size_t bytes = (size_t)kArSweepNumel[j] * 4;
+                if (hipMalloc(&in[j], bytes) != hipSuccess || hipMalloc(&out[j], bytes) != hipSuccess) {
+                    t->rc_launch = RAD_E_NOMEM;
+                    break;
+                }
+            }
+        }
+        if (t->shared) {
+            ps.push_back(PI("nblocks", st_shared_nblocks(t->per_card, 1024, 8)));
+            t->shared->wait();
+        }
+        const bool ok_run = t->rc_init == RAD_OK && t->rc_launch == RAD_OK;
+        for (int round = 0; round < kArSweepRounds; ++round) {
+            if (ok_run && t->rc_launch == RAD_OK) {
+                for (int j = 0; j < kArSweepN; ++j) {
+                    const size_t bytes = (size_t)kArSweepNumel[j] * 4;
+                    const float v = (float)(round * kArSweepN + j + 1);
+                    std::vector<float> h((size_t)kArSweepNumel[j], (float)(t->rank + 1) * v);
+                    hip_ck(hipMemcpyAsync(in[j], h.data(), bytes, hipMemcpyHostToDevice, st), "hipMemcpyAsync", __LINE__);
+                    hip_ck(hipMemsetAsync(out[j], 0, bytes, st), "hipMemsetAsync", __LINE__);
+                }
+                st_stream_sync(st);
+            }
+            if (t->shared) t->shared->wait();
+            if (ok_run && t->rc_launch == RAD_OK) {
+                for (int j = 0; j < kArSweepN && t->rc_launch == RAD_OK; ++j) {
+                    RadTensor ts[2] = { T(in[j], RAD_F32, { kArSweepNumel[j] }),
+                                        T(out[j], RAD_F32, { kArSweepNumel[j] }) };
+                    RadArgs a;
+                    std::memset(&a, 0, sizeof(a));
+                    a.t = ts; a.n_t = 2;
+                    a.p = ps.data(); a.n_p = (int)ps.size();
+                    a.instance = t->inst;
+                    a.rank = t->rank;
+                    a.world_size = t->world;
+                    t->rc_launch = t->row->launch(&a, st);
+                }
+                st_stream_sync(st);
+            }
+            if (t->shared) t->shared->wait();
+            if (ok_run && t->rc_launch == RAD_OK) {
+                for (int j = 0; j < kArSweepN; ++j) {
+                    const float v = (float)(round * kArSweepN + j + 1);
+                    std::vector<float> h((size_t)kArSweepNumel[j]);
+                    hip_ck(hipMemcpyAsync(h.data(), out[j], h.size() * 4, hipMemcpyDeviceToHost, st),
+                           "hipMemcpyAsync", __LINE__);
+                    st_stream_sync(st);
+                    for (float x : h) if (x != tri * v) ++t->bad;
+                }
+            }
+        }
+        for (int j = 0; j < kArSweepN; ++j) {
+            if (in[j]) st_free(in[j]);
+            if (out[j]) st_free(out[j]);
+        }
+        if (st) hip_ck(hipStreamDestroy(st), "hipStreamDestroy", __LINE__);
+        return;
+    }
+    if (t->shared) {
+        t->shared->wait();
+        for (int round = 0; round < kArSweepRounds; ++round) {
+            t->shared->wait();
+            t->shared->wait();
+        }
+    }
+    if (st) hip_ck(hipStreamDestroy(st), "hipStreamDestroy", __LINE__);
+}
+
+static void ar_two_rank_sweep(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    if (devs.size() < 2) { skip(name, "fewer than two gfx103x cards"); return; }
+    ArSweep a{ row, 0, devs[0] }, b{ row, 1, devs[1] };
+    std::thread ta(ar_sweep_worker, &a), tb(ar_sweep_worker, &b);
+    ta.join();
+    tb.join();
+    ok("2-rank all-reduce init at the widest message",
+       a.rc_init == RAD_OK && b.rc_init == RAD_OK,
+       "rc " + std::to_string(a.rc_init) + "/" + std::to_string(b.rc_init));
+    if (a.rc_init != RAD_OK || b.rc_init != RAD_OK) return;
+    ok("2-rank all-reduce, 32 rounds of launches back to back at changing block counts, every "
+       "sum exact on both ranks",
+       a.rc_launch == RAD_OK && b.rc_launch == RAD_OK && a.bad == 0 && b.bad == 0,
+       "rc " + std::to_string(a.rc_launch) + "/" + std::to_string(b.rc_launch) + ", " +
+       std::to_string(a.bad + b.bad) + " elements wrong");
+    if (row->fini) { row->fini(a.inst); row->fini(b.inst); }
+}
+
+/* Every peer push landing after its flag (the kernel's test mode, r2d_ar_late_push_pin): a push
+ * over PCIe P2P sometimes lands a microsecond or more after the release flag that follows it, so a
+ * reader that trusted the flag would sum the slot's previous contents. The push check
+ * (r2d_ar_seq.h) makes the reader wait for the bytes; here every launch of the sweep needs it. */
+static void ar_two_rank_late(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    if (devs.size() < 2) { skip(name, "fewer than two gfx103x cards"); return; }
+    if (hook_stubbed("r2d_ar_late_push_pin")) {
+        skip(name, "the plugin stubs r2d_ar_late_push_pin: nothing would land late");
+        return;
+    }
+    pl.pin_late_push(1);
+    ArSweep a{ row, 0, devs[0] }, b{ row, 1, devs[1] };
+    std::thread ta(ar_sweep_worker, &a), tb(ar_sweep_worker, &b);
+    ta.join();
+    tb.join();
+    pl.pin_late_push(0);
+    ok("2-rank all-reduce init, pushes landing after their flags",
+       a.rc_init == RAD_OK && b.rc_init == RAD_OK,
+       "rc " + std::to_string(a.rc_init) + "/" + std::to_string(b.rc_init));
+    if (a.rc_init != RAD_OK || b.rc_init != RAD_OK) return;
+    ok("2-rank all-reduce, every push landing ~20 us after its flag, 32 rounds, every sum exact on "
+       "both ranks",
+       a.rc_launch == RAD_OK && b.rc_launch == RAD_OK && a.bad == 0 && b.bad == 0,
+       "rc " + std::to_string(a.rc_launch) + "/" + std::to_string(b.rc_launch) + ", " +
+       std::to_string(a.bad + b.bad) + " elements wrong");
+    if (row->fini) { row->fini(a.inst); row->fini(b.inst); }
+}
+
+/* ------------------------------------------------------------------ the two-rank all-gather */
+/* The payload is what the vocab-parallel sampler gathers: (u32 global token id, f32 logit) pairs.
+ * A token id's bit pattern read as f32 is a denormal, so an all-gather emulated by an all-reduce
+ * over zero-padded planes would flush ids to zero where denormals flush. This checks the bytes on
+ * both ranks, for both halves. */
+static void gather_worker(ArThread* t) {
+    hipStream_t st = nullptr;
+    if (st_set_device(t->dev) != hipSuccess ||
+        (t->shared && hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess)) {
+        t->rc_init = RAD_E_DEVICE;
+        if (t->shared) { t->shared->wait(); t->shared->wait(); }
+        return;
+    }
+    std::vector<RadParam> ps = {
+        PI("world_size", t->world), PI("numel", t->numel), PS("dtype", "f32"),
+    };
+    if (t->row_elems > 0) ps.push_back(PI("row", t->row_elems));
+    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
+    if (t->rc_init != RAD_OK) {
+        if (t->shared) { t->shared->wait(); t->shared->wait(); }
+        if (st) hip_ck(hipStreamDestroy(st), "hipStreamDestroy", __LINE__);
+        return;
+    }
+
+    void* in = nullptr;
+    void* out = nullptr;
+    const int64_t rows = t->pitch > 0 ? t->numel / t->row_elems : 0;
+    const int64_t out_n = t->pitch > 0 ? rows * t->pitch : t->numel * t->world;
+    if (hipMalloc(&in, (size_t)t->numel * 4) != hipSuccess ||
+        hipMalloc(&out, (size_t)out_n * 4) != hipSuccess) {
+        t->rc_launch = RAD_E_NOMEM;
+        if (t->shared) { t->shared->wait(); t->shared->wait(); }
+        if (in) st_free(in);
+        if (out) st_free(out);
+        if (st) hip_ck(hipStreamDestroy(st), "hipStreamDestroy", __LINE__);
+        return;
+    }
+
+    std::vector<uint32_t> h((size_t)t->numel);
+    for (int64_t i = 0; i < t->numel; i += 2) {
+        h[(size_t)i] = (uint32_t)(t->rank * 124160 + (int)i + 1);          /* a real token id */
+        const float v = (float)(t->rank + 1) * 0.5f + (float)i;            /* its logit */
+        std::memcpy(&h[(size_t)i + 1], &v, 4);
+    }
+    if (t->spitch > 0) {   /* each row's contribution at the front of a wider row of junk */
+        const int64_t srows = t->numel / t->row_elems;
+        std::vector<uint32_t> hp((size_t)(srows * t->spitch), 0xCDCDCDCDu);
+        for (int64_t m = 0; m < srows; ++m)
+            std::memcpy(&hp[(size_t)(m * t->spitch)], &h[(size_t)(m * t->row_elems)],
+                        (size_t)t->row_elems * 4);
+        st_free(in);
+        if (hipMalloc(&in, hp.size() * 4) != hipSuccess) {
+            t->rc_launch = RAD_E_NOMEM;
+            if (t->shared) { t->shared->wait(); t->shared->wait(); }
+            if (out) st_free(out);
+            if (st) hip_ck(hipStreamDestroy(st), "hipStreamDestroy", __LINE__);
+            return;
+        }
+        hip_ck(hipMemcpyAsync(in, hp.data(), hp.size() * 4, hipMemcpyHostToDevice, st), "hipMemcpyAsync", __LINE__);
+    } else {
+        hip_ck(hipMemcpyAsync(in, h.data(), h.size() * 4, hipMemcpyHostToDevice, st), "hipMemcpyAsync", __LINE__);
+    }
+    hip_ck(hipMemsetAsync(out, 0xAB, (size_t)out_n * 4, st), "hipMemsetAsync", __LINE__);   /* marks untouched slices */
+    st_stream_sync(st);
+    if (t->shared) {
+        ps.push_back(PI("nblocks", st_shared_nblocks(t->per_card, 1024, 8)));
+        t->shared->wait();
+    }
+
+    RadTensor ts[2] = { T(in, RAD_F32, { t->numel }), T(out, RAD_F32, { t->numel * t->world }) };
+    if (t->pitch > 0) {   /* [rows][world * row], the leading columns of rows `pitch` apart */
+        ts[1] = T(out, RAD_F32, { rows, t->world * t->row_elems });
+        ts[1].stride[0] = t->pitch;
+    }
+    if (t->spitch > 0) {  /* [rows][row], read `spitch` apart */
+        ts[0] = T(in, RAD_F32, { t->numel / t->row_elems, t->row_elems });
+        ts[0].stride[0] = t->spitch;
+    }
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts; a.n_t = 2;
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.instance = t->inst;
+    a.rank = t->rank;
+    a.world_size = t->world;
+    t->rc_launch = t->row->launch(&a, st);
+    st_stream_sync(st);
+
+    t->out.assign((size_t)out_n, 0.0f);
+    hip_ck(hipMemcpyAsync(t->out.data(), out, t->out.size() * 4, hipMemcpyDeviceToHost, st),
+           "hipMemcpyAsync", __LINE__);
+    st_stream_sync(st);
+    if (t->shared) t->shared->wait();
+    st_free(in);
+    st_free(out);
+    if (st) hip_ck(hipStreamDestroy(st), "hipStreamDestroy", __LINE__);
+}
+
+static void gather_two_rank(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    if (devs.size() < 2) { skip(name, "fewer than two gfx103x cards"); return; }
+
+    const int64_t numel = 8192;   /* the sampler's own message at 4 rows and 1024 candidates */
+    ArThread a{ row, 0, devs[0], numel }, b{ row, 1, devs[1], numel };
+    std::thread ta(gather_worker, &a), tb(gather_worker, &b);
+    ta.join();
+    tb.join();
+
+    ok("2-rank all-gather init (peer rendezvous)",
+       a.rc_init == RAD_OK && b.rc_init == RAD_OK,
+       "rc " + std::to_string(a.rc_init) + "/" + std::to_string(b.rc_init));
+    if (a.rc_init != RAD_OK || b.rc_init != RAD_OK) return;
+    ok("2-rank all-gather launch",
+       a.rc_launch == RAD_OK && b.rc_launch == RAD_OK,
+       "rc " + std::to_string(a.rc_launch) + "/" + std::to_string(b.rc_launch));
+
+    /* What each rank sent, rebuilt on the host rather than read from the device. */
+    auto sent = [](int rank, int64_t i) -> uint32_t {
+        if ((i & 1) == 0) return (uint32_t)(rank * 124160 + (int)i + 1);
+        uint32_t u; const float v = (float)(rank + 1) * 0.5f + (float)(i - 1);
+        std::memcpy(&u, &v, 4);
+        return u;
+    };
+    int64_t bad = 0, bad_id = 0;
+    for (const ArThread* t : { &a, &b }) {
+        for (int r = 0; r < 2; ++r) {
+            for (int64_t i = 0; i < numel; ++i) {
+                uint32_t got;
+                std::memcpy(&got, &t->out[(size_t)(r * numel + i)], 4);
+                if (got == sent(r, i)) continue;
+                ++bad;
+                if ((i & 1) == 0) ++bad_id;
+            }
+        }
+    }
+    ok("2-rank all-gather places both ranks' bytes on both ranks, bit for bit", bad == 0,
+       std::to_string(bad) + " words wrong, " + std::to_string(bad_id) + " of them token ids");
+
+    if (row->fini) { row->fini(a.inst); row->fini(b.inst); }
+
+    /* The row-interleaved placement the sampler uses: input [rows][row], output [rows][2][row],
+     * rank 1's row m directly after rank 0's. A concatenating gather passes the check above and
+     * fails this one. */
+    const int64_t rowe = 2048;                     /* 4 rows of 1024 (id, logit) pairs */
+    ArThread c{ row, 0, devs[0], numel }, d{ row, 1, devs[1], numel };
+    c.row_elems = d.row_elems = rowe;
+    std::thread tc(gather_worker, &c), td(gather_worker, &d);
+    tc.join();
+    td.join();
+    if (c.rc_init != RAD_OK || d.rc_init != RAD_OK || c.rc_launch != RAD_OK ||
+        d.rc_launch != RAD_OK) {
+        ok("2-rank all-gather, row-interleaved", false,
+           "rc " + std::to_string(c.rc_init) + "/" + std::to_string(d.rc_init) + " init, " +
+           std::to_string(c.rc_launch) + "/" + std::to_string(d.rc_launch) + " launch");
+        return;
+    }
+    const int64_t nrows = numel / rowe;
+    bad = bad_id = 0;
+    for (const ArThread* t : { &c, &d }) {
+        for (int64_t m = 0; m < nrows; ++m) {
+            for (int r = 0; r < 2; ++r) {
+                for (int64_t j = 0; j < rowe; ++j) {
+                    uint32_t got;
+                    std::memcpy(&got, &t->out[(size_t)(m * 2 * rowe + r * rowe + j)], 4);
+                    if (got == sent(r, m * rowe + j)) continue;
+                    ++bad;
+                    if ((j & 1) == 0) ++bad_id;
+                }
+            }
+        }
+    }
+    ok("2-rank all-gather interleaves by row, so one row carries both ranks", bad == 0,
+       std::to_string(bad) + " words wrong, " + std::to_string(bad_id) + " of them token ids");
+
+    if (row->fini) { row->fini(c.inst); row->fini(d.inst); }
+    ok("2-rank all-gather fini ran", true);
+}
+
+/* ------------------------------------------------------------------ the wide (3/4/8-rank) family */
+/* The wide kernels are templated on the world size; these cases run them at 3, 4 and 8 ranks (4
+ * is the TP4 width, 8 the TP8 one). Checked: a rendezvous of `world`, a sum of 1 + 2 + .. + world
+ * on every rank bit for bit, slot parity surviving a block-count sweep, and the gather placing
+ * every slice in both layouts. Skipped on fewer cards than the width, with the width named in the
+ * skip. */
+static void ar_wide_rank(const Plugin& pl, const std::vector<int>& devs, const char* name,
+                         int world) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    if ((int)devs.size() < world) {
+        skip(name, (std::string("needs ") + std::to_string(world) + " gfx103x cards").c_str());
+        return;
+    }
+    const int64_t numel = 8192;
+    const std::string w = std::to_string(world);
+    const bool shared = st_has_shared_dev(devs, world);
+    const int per_card = st_max_ranks_per_card(devs, world);
+    StBarrier bar(world);
+    std::vector<ArThread> t;
+    std::vector<std::thread> th;
+    for (int r = 0; r < world; ++r) t.push_back(ArThread{ row, r, devs[(size_t)r], numel });
+    for (int r = 0; r < world; ++r) {
+        t[(size_t)r].world = world;
+        t[(size_t)r].shared = shared ? &bar : nullptr;
+        t[(size_t)r].per_card = per_card;
+        th.emplace_back(ar_worker, &t[(size_t)r]);
+    }
+    for (std::thread& x : th) x.join();
+    bool up = true;
+    std::string rcs;
+    for (const ArThread& a : t) { up = up && a.rc_init == RAD_OK; rcs += std::to_string(a.rc_init) + "/"; }
+    ok((w + "-rank all-reduce init (peer rendezvous)").c_str(), up, rcs);
+    if (!up) return;
+    up = true; rcs.clear();
+    for (const ArThread& a : t) { up = up && a.rc_launch == RAD_OK; rcs += std::to_string(a.rc_launch) + "/"; }
+    ok((w + "-rank all-reduce launch").c_str(), up, rcs);
+    /* Rank r contributes (r + 1), so the fold is the triangular number -- 6 at three, 10 at four. */
+    const float want = (float)(world * (world + 1) / 2);
+    int64_t bad = 0;
+    for (const ArThread& a : t)
+        for (int64_t i = 0; i < numel; ++i) if (a.out[(size_t)i] != want) ++bad;
+    ok((w + "-rank all-reduce sums 1 + 2 + .. + " + w + " == " + std::to_string((int)want) +
+        " on every rank, bit for bit").c_str(), bad == 0,
+       std::to_string(bad) + " elements wrong");
+    if (row->fini) for (ArThread& a : t) row->fini(a.inst);
+    ok((w + "-rank all-reduce fini ran").c_str(), true);
+
+    /* Block counts that change launch to launch on one instance: the wide family takes its slot
+     * parity from the shared counters exactly as the pair does, and this is the check that it
+     * does so at a width whose flag array is [block][world]. */
+    std::vector<ArSweep> s;
+    std::vector<std::thread> sh2;
+    for (int r = 0; r < world; ++r) s.push_back(ArSweep{ row, r, devs[(size_t)r] });
+    for (int r = 0; r < world; ++r) {
+        s[(size_t)r].world = world;
+        s[(size_t)r].shared = shared ? &bar : nullptr;
+        s[(size_t)r].per_card = per_card;
+        sh2.emplace_back(ar_sweep_worker, &s[(size_t)r]);
+    }
+    for (std::thread& x : sh2) x.join();
+    up = true; rcs.clear();
+    int64_t bad2 = 0;
+    for (const ArSweep& a : s) {
+        up = up && a.rc_init == RAD_OK && a.rc_launch == RAD_OK;
+        bad2 += a.bad;
+        rcs += std::to_string(a.rc_init) + "/" + std::to_string(a.rc_launch) + " ";
+    }
+    ok((w + "-rank all-reduce, 32 rounds of eight launches at changing block counts on one "
+        "instance").c_str(),
+       up && bad2 == 0,
+       up ? std::to_string(bad2) + " elements wrong" : "init/launch rc " + rcs);
+    if (row->fini) for (ArSweep& a : s) if (a.inst) row->fini(a.inst);
+}
+
+/* The three-rank all-reduce rows, at the sizes that select the two-shot and sizes that do not
+ * divide.
+ *
+ * Every element has its own value, so a word reduced by the wrong owner, gathered from the wrong
+ * slot or dropped at a short shard's end shows at a known index. The sizes walk the uneven split
+ * (words % 3 of 0, 1 and 2) from 16 words to past 20971520, in place and once out of place, back
+ * to back on one instance (slot parity, changing block counts). The oracle is the kernel's fold:
+ * fp32 in ascending rank order, rounded once, bit for bit; it is also the one-shot's answer, so
+ * the band edge between the rows changes no bits. */
 struct ArPattern {
     const RadKernelInfo* row = nullptr;
     int rank = 0, dev = 0;
@@ -33657,6 +33786,7 @@ struct ArPattern {
      * launch, since an allocation may wait for the card, and the card for a launch spinning on a
      * rank that has not launched yet. */
     StBarrier* shared = nullptr;
+    int per_card = 1;
     void* inst = nullptr;
     int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
     std::vector<std::vector<float>> out;
@@ -33730,51 +33860,59 @@ static void ar_pattern_worker(ArPattern* t) {
     if (t->shared) {
         /* 8 blocks a rank on a card of its own; on a shared card only as many as fit beside the
          * other ranks' grids (st_shared_nblocks). */
-        ps.push_back(PI("nblocks", st_shared_nblocks(t->world, 1024, 8)));
+        ps.push_back(PI("nblocks", st_shared_nblocks(t->per_card, 1024, 8)));
         t->shared->wait();
     }
     auto copy = [&](void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
         hip_ck(hipMemcpyAsync(dst, src, bytes, kind, st), "hipMemcpyAsync", __LINE__);
         st_stream_sync(st);
     };
-    std::vector<uint8_t> h((size_t)most * esz);
-    for (size_t k = 0; t->rc_init == RAD_OK && t->rc_launch != RAD_E_NOMEM &&
-                       k < t->sizes.size(); ++k) {
+    const bool ok_run = t->rc_init == RAD_OK && t->rc_launch != RAD_E_NOMEM;
+    std::vector<uint8_t> h(ok_run ? (size_t)most * esz : 0);
+    for (size_t k = 0; k < t->sizes.size(); ++k) {
         const int64_t n = t->sizes[k];
-        for (int64_t i = 0; i < n; ++i) {
-            const float v = ar_value(t->coded_pattern, t->rank, i);
-            if (bf) { const uint16_t b = h_to_bf16(v); std::memcpy(&h[(size_t)i * 2], &b, 2); }
-            else    std::memcpy(&h[(size_t)i * 4], &v, 4);
-        }
-        copy(in, h.data(), (size_t)n * esz, hipMemcpyHostToDevice);
         const bool oop = (int)k == t->out_of_place;
-        if (oop) {
-            hip_ck(hipMemsetAsync(out, 0, (size_t)n * esz, st), "hipMemsetAsync", __LINE__);
+        if (ok_run) {
+            for (int64_t i = 0; i < n; ++i) {
+                const float v = ar_value(t->coded_pattern, t->rank, i);
+                if (bf) { const uint16_t b = h_to_bf16(v); std::memcpy(&h[(size_t)i * 2], &b, 2); }
+                else    std::memcpy(&h[(size_t)i * 4], &v, 4);
+            }
+            copy(in, h.data(), (size_t)n * esz, hipMemcpyHostToDevice);
+            if (oop) {
+                hip_ck(hipMemsetAsync(out, 0, (size_t)n * esz, st), "hipMemsetAsync", __LINE__);
+                st_stream_sync(st);
+            }
+        }
+        if (t->shared) t->shared->wait();
+        if (ok_run) {
+            const uint32_t dt = bf ? RAD_BF16 : RAD_F32;
+            RadTensor ts[2] = { T(in, dt, { n }), T(out, dt, { n }) };
+            RadArgs a;
+            std::memset(&a, 0, sizeof(a));
+            a.t = ts; a.n_t = oop ? 2 : 1;
+            std::vector<RadParam> lp = ps;
+            if (k < t->pieces.size() && t->pieces[k] > 0) lp.push_back(PI("pieces", t->pieces[k]));
+            if (t->coded >= 0) lp.push_back(PI("coded", t->coded));
+            if (t->form >= 0) lp.push_back(PI("form", t->form));
+            a.p = lp.data(); a.n_p = (int)lp.size();
+            a.instance = t->inst;
+            a.rank = t->rank;
+            a.world_size = t->world;
+            const int rc = t->row->launch(&a, st);
             st_stream_sync(st);
+            if (rc != RAD_OK && t->rc_launch == RAD_OK) t->rc_launch = rc;
         }
-        const uint32_t dt = bf ? RAD_BF16 : RAD_F32;
-        RadTensor ts[2] = { T(in, dt, { n }), T(out, dt, { n }) };
-        RadArgs a;
-        std::memset(&a, 0, sizeof(a));
-        a.t = ts; a.n_t = oop ? 2 : 1;
-        std::vector<RadParam> lp = ps;
-        if (k < t->pieces.size() && t->pieces[k] > 0) lp.push_back(PI("pieces", t->pieces[k]));
-        if (t->coded >= 0) lp.push_back(PI("coded", t->coded));
-        if (t->form >= 0) lp.push_back(PI("form", t->form));
-        a.p = lp.data(); a.n_p = (int)lp.size();
-        a.instance = t->inst;
-        a.rank = t->rank;
-        a.world_size = t->world;
-        const int rc = t->row->launch(&a, st);
-        st_stream_sync(st);
-        if (rc != RAD_OK && t->rc_launch == RAD_OK) t->rc_launch = rc;
-        copy(h.data(), oop ? out : in, (size_t)n * esz, hipMemcpyDeviceToHost);
-        std::vector<float> got((size_t)n);
-        for (int64_t i = 0; i < n; ++i) {
-            if (bf) { uint16_t b; std::memcpy(&b, &h[(size_t)i * 2], 2); got[(size_t)i] = h_bf16(b); }
-            else    std::memcpy(&got[(size_t)i], &h[(size_t)i * 4], 4);
+        if (t->shared) t->shared->wait();
+        if (ok_run) {
+            copy(h.data(), oop ? out : in, (size_t)n * esz, hipMemcpyDeviceToHost);
+            std::vector<float> got((size_t)n);
+            for (int64_t i = 0; i < n; ++i) {
+                if (bf) { uint16_t b; std::memcpy(&b, &h[(size_t)i * 2], 2); got[(size_t)i] = h_bf16(b); }
+                else    std::memcpy(&got[(size_t)i], &h[(size_t)i * 4], 4);
+            }
+            t->out.push_back(std::move(got));
         }
-        t->out.push_back(std::move(got));
     }
     if (in) st_free(in);
     if (out) st_free(out);
@@ -33790,11 +33928,14 @@ struct ArPatternRun {
 /* Starts one ArPattern thread a rank, the ranks sharing a barrier when they share a card. */
 static void ar_pattern_run(std::vector<ArPattern>& t, const std::vector<int>& devs) {
     const int world = (int)t.size();
+    const bool shared = st_has_shared_dev(devs, world);
+    const int per_card = st_max_ranks_per_card(devs, world);
     StBarrier bar(world);
     std::vector<std::thread> th;
     for (int r = 0; r < world; ++r) {
         t[(size_t)r].rank = r; t[(size_t)r].dev = devs[(size_t)r]; t[(size_t)r].world = world;
-        t[(size_t)r].shared = devs[0] == devs[(size_t)world - 1] ? &bar : nullptr;
+        t[(size_t)r].shared = shared ? &bar : nullptr;
+        t[(size_t)r].per_card = per_card;
         th.emplace_back(ar_pattern_worker, &t[(size_t)r]);
     }
     for (std::thread& x : th) x.join();
@@ -33894,11 +34035,19 @@ static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, cons
             { "fp32", { 1048580 - 4, 524352 }, 0 },
         };
         /* Eight ranks end the one-shot band at 8192 (R2D_AR_8RANK_ONESHOT_MAX_ELEMS): the edge
-         * there instead, words divisible by eight on both sides. */
-        if (world == 8) runs = {
-            { "bf16", { 4194304, 128, 8192, 8256, 4196352, 20971520, 46137344, 4194304 }, 2 },
-            { "fp32", { 8192, 8256, 1048576 }, 0 },
-        };
+         * there instead, words divisible by eight on both sides. One-shot pushes (ws - 1)x the
+         * whole message over PCIe, so on PCIe its sweep caps at 4M (512x past its 8192 ceiling)
+         * while the two-shot sweeps 20M and 46M. */
+        if (world == 8) {
+            if (std::strstr(name, "oneshot")) runs = {
+                { "bf16", { 4194304, 128, 8192, 8256, 65536, 4194304 }, 2 },
+                { "fp32", { 8192, 8256, 1048576 }, 0 },
+            };
+            else runs = {
+                { "bf16", { 4194304, 128, 8192, 8256, 4196352, 20971520, 46137344, 4194304 }, 2 },
+                { "fp32", { 8192, 8256, 1048576 }, 0 },
+            };
+        }
     }
     for (const Run& run : runs)
         if (!ar_pattern_check(row, devs, name, world, run)) return;
@@ -34376,10 +34525,13 @@ static void ar8_perf(const Plugin& pl, int64_t numel, int iters, const char* dty
             devs.push_back(d);
     }
     if ((int)devs.size() < W && st_one_card() && !devs.empty()) {
-        std::printf("eight ranks on device %d (R2D_SELFTEST_ONE_CARD): the bits are checked as on "
+        const size_t ncards = devs.size();
+        std::vector<int> dv((size_t)W);
+        for (int r = 0; r < W; ++r) dv[(size_t)r] = devs[(size_t)r % ncards];
+        devs = std::move(dv);
+        std::printf("eight ranks on %zu device(s) (R2D_SELFTEST_ONE_CARD): the bits are checked as on "
                     "eight cards; the times are not a board's, the card time-slices the ranks' "
-                    "queues\n", devs[0]);
-        devs.assign((size_t)W, devs[0]);
+                    "queues\n", ncards);
     }
     if ((int)devs.size() < W) { std::printf("--perfar8: needs 8 gfx103x cards, found %zu\n",
                                              devs.size()); return; }
@@ -34421,8 +34573,8 @@ static void ar8_perf(const Plugin& pl, int64_t numel, int iters, const char* dty
     /* Ranks sharing a card must have every block resident at once, since a block spins until its
      * twins on the other ranks arrive: eight ranks of at most 8 blocks of 1024 threads fit an R9700,
      * and the block rule can ask for 16. */
-    const std::vector<int> nbs = devs[0] == devs[W - 1] ? std::vector<int>{ 4, 8 }
-                                                        : std::vector<int>{ 0, 4, 8, 16, 32, 64 };
+    const std::vector<int> nbs = st_has_shared_dev(devs, W) ? std::vector<int>{ 4, 8 }
+                                                            : std::vector<int>{ 0, 4, 8, 16, 32, 64 };
     std::printf("eight-rank exact all-reduce, %s, %d launches a point, %s\n", dtype, iters,
                 g_cold > 0 ? fmt("cold (%lld MiB read before each; last arriver / with skew, "
                                  "medians)", (long long)(g_cold >> 20)).c_str()
@@ -34637,6 +34789,8 @@ struct ArTi8 {
     void* inst = nullptr;
     int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
     std::vector<std::vector<uint16_t>> out;
+    StBarrier* shared = nullptr;
+    int per_card = 1;
 };
 
 static float ar_ti8_value(int rank, int64_t i) {
@@ -34645,37 +34799,68 @@ static float ar_ti8_value(int rank, int64_t i) {
 }
 
 static void ar_ti8_worker(ArTi8* t) {
-    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
-    int64_t most = 0;
-    for (int64_t n : t->sizes) most = n > most ? n : most;
-    std::vector<RadParam> ps = {
-        PI("world_size", t->world), PI("numel", most), PS("dtype", "bf16"), PI("exact", 0),
-        PI("min_bytes", 131072),
-    };
-    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
-    if (t->rc_init != RAD_OK) return;
-    void* buf = nullptr;
-    if (hipMalloc(&buf, (size_t)most * 2) != hipSuccess) { t->rc_launch = RAD_E_NOMEM; return; }
-    std::vector<uint16_t> h((size_t)most);
-    for (int64_t n : t->sizes) {
-        for (int64_t i = 0; i < n; ++i) h[(size_t)i] = h_to_bf16(ar_ti8_value(t->rank, i));
-        st_memcpy(buf, h.data(), (size_t)n * 2, hipMemcpyHostToDevice);
-        RadTensor ts[1] = { T(buf, RAD_BF16, { n }) };
-        RadArgs a;
-        std::memset(&a, 0, sizeof(a));
-        a.t = ts; a.n_t = 1;
-        a.p = ps.data(); a.n_p = (int)ps.size();
-        a.instance = t->inst;
-        a.rank = t->rank;
-        a.world_size = t->world;
-        const int rc = t->row->launch(&a, nullptr);
-        st_stream_sync(nullptr);
-        if (rc != RAD_OK && t->rc_launch == RAD_OK) t->rc_launch = rc;
-        std::vector<uint16_t> got((size_t)n);
-        st_memcpy(got.data(), buf, (size_t)n * 2, hipMemcpyDeviceToHost);
-        t->out.push_back(std::move(got));
+    hipStream_t st = nullptr;
+    if (st_set_device(t->dev) != hipSuccess ||
+        (t->shared && hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess)) {
+        t->rc_init = RAD_E_DEVICE;
+    } else {
+        int64_t most = 0;
+        for (int64_t n : t->sizes) most = n > most ? n : most;
+        std::vector<RadParam> ps = {
+            PI("world_size", t->world), PI("numel", most), PS("dtype", "bf16"), PI("exact", 0),
+            PI("min_bytes", 131072),
+        };
+        t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
+        void* buf = nullptr;
+        if (t->rc_init == RAD_OK && hipMalloc(&buf, (size_t)most * 2) != hipSuccess)
+            t->rc_launch = RAD_E_NOMEM;
+        if (t->shared) {
+            ps.push_back(PI("nblocks", st_shared_nblocks(t->per_card, 1024, 8)));
+            t->shared->wait();
+        }
+        const bool ok_run = t->rc_init == RAD_OK && t->rc_launch != RAD_E_NOMEM;
+        std::vector<uint16_t> h(ok_run ? (size_t)most : 0);
+        for (int64_t n : t->sizes) {
+            if (ok_run) {
+                for (int64_t i = 0; i < n; ++i) h[(size_t)i] = h_to_bf16(ar_ti8_value(t->rank, i));
+                hip_ck(hipMemcpyAsync(buf, h.data(), (size_t)n * 2, hipMemcpyHostToDevice, st), "hipMemcpyAsync", __LINE__);
+                st_stream_sync(st);
+            }
+            if (t->shared) t->shared->wait();
+            if (ok_run) {
+                RadTensor ts[1] = { T(buf, RAD_BF16, { n }) };
+                RadArgs a;
+                std::memset(&a, 0, sizeof(a));
+                a.t = ts; a.n_t = 1;
+                a.p = ps.data(); a.n_p = (int)ps.size();
+                a.instance = t->inst;
+                a.rank = t->rank;
+                a.world_size = t->world;
+                const int rc = t->row->launch(&a, st);
+                st_stream_sync(st);
+                if (rc != RAD_OK && t->rc_launch == RAD_OK) t->rc_launch = rc;
+            }
+            if (t->shared) t->shared->wait();
+            if (ok_run) {
+                std::vector<uint16_t> got((size_t)n);
+                hip_ck(hipMemcpyAsync(got.data(), buf, (size_t)n * 2, hipMemcpyDeviceToHost, st),
+                       "hipMemcpyAsync", __LINE__);
+                st_stream_sync(st);
+                t->out.push_back(std::move(got));
+            }
+        }
+        if (buf) st_free(buf);
+        if (st) hip_ck(hipStreamDestroy(st), "hipStreamDestroy", __LINE__);
+        return;
     }
-    st_free(buf);
+    if (t->shared) {
+        t->shared->wait();
+        for (size_t k = 0; k < t->sizes.size(); ++k) {
+            t->shared->wait();
+            t->shared->wait();
+        }
+    }
+    if (st) hip_ck(hipStreamDestroy(st), "hipStreamDestroy", __LINE__);
 }
 
 static void ar_wide_ti8(const Plugin& pl, const std::vector<int>& devs, const char* name,
@@ -34695,12 +34880,17 @@ static void ar_wide_ti8(const Plugin& pl, const std::vector<int>& devs, const ch
     /* The wire's tile: at three any whole group of 32 goes lossy (the 3-rank entry only asks
      * numel % 32 == 0); at four the shard must be whole groups too, so the fallback rule is
      * numel % (32 * 4) == 0 (r2d_rad_ar_twoshot_4rank_ti8). */
-    const int64_t tile = world == 3 ? 32 : 32 * (int64_t)world;
+    const int64_t tile = (world == 3 || world == 8) ? 32 : 32 * (int64_t)world;
+    const bool shared = st_has_shared_dev(devs, world);
+    const int per_card = st_max_ranks_per_card(devs, world);
+    StBarrier bar(world);
     std::vector<ArTi8> t((size_t)world);
     std::vector<std::thread> th;
     for (int r = 0; r < world; ++r) {
         t[(size_t)r].row = row; t[(size_t)r].rank = r; t[(size_t)r].dev = devs[(size_t)r];
         t[(size_t)r].world = world; t[(size_t)r].sizes = sizes;
+        t[(size_t)r].shared = shared ? &bar : nullptr;
+        t[(size_t)r].per_card = per_card;
         th.emplace_back(ar_ti8_worker, &t[(size_t)r]);
     }
     for (std::thread& x : th) x.join();
@@ -34765,6 +34955,9 @@ static void gather_wide_rank(const Plugin& pl, const std::vector<int>& devs, con
     const int64_t numel = 8192;   /* the sampler's own message at 4 rows and 1024 candidates */
     const int W = world;
     const std::string w = std::to_string(world);
+    const bool shared = st_has_shared_dev(devs, W);
+    const int per_card = st_max_ranks_per_card(devs, W);
+    StBarrier bar(W);
     /* What each rank sent, rebuilt here rather than read back off the device (gather_two_rank). */
     auto sent = [](int rank, int64_t i) -> uint32_t {
         if ((i & 1) == 0) return (uint32_t)(rank * 124160 + (int)i + 1);
@@ -34778,6 +34971,8 @@ static void gather_wide_rank(const Plugin& pl, const std::vector<int>& devs, con
         for (int r = 0; r < W; ++r) {
             t[(size_t)r] = ArThread{ row, r, devs[(size_t)r], numel };
             t[(size_t)r].world = W;
+            t[(size_t)r].shared = shared ? &bar : nullptr;
+            t[(size_t)r].per_card = per_card;
             th.emplace_back(gather_worker, &t[(size_t)r]);
         }
         for (std::thread& x : th) x.join();
@@ -34816,6 +35011,8 @@ static void gather_wide_rank(const Plugin& pl, const std::vector<int>& devs, con
         t[(size_t)r] = ArThread{ row, r, devs[(size_t)r], numel };
         t[(size_t)r].world = W;
         t[(size_t)r].row_elems = rowe;
+        t[(size_t)r].shared = shared ? &bar : nullptr;
+        t[(size_t)r].per_card = per_card;
         th.emplace_back(gather_worker, &t[(size_t)r]);
     }
     for (std::thread& x : th) x.join();
@@ -34861,6 +35058,8 @@ static void gather_wide_rank(const Plugin& pl, const std::vector<int>& devs, con
             tp[(size_t)r].world = W;
             tp[(size_t)r].row_elems = rowe;
             tp[(size_t)r].pitch = pitch;
+            tp[(size_t)r].shared = shared ? &bar : nullptr;
+            tp[(size_t)r].per_card = per_card;
             thp.emplace_back(gather_worker, &tp[(size_t)r]);
         }
         for (std::thread& x : thp) x.join();
@@ -34905,6 +35104,8 @@ static void gather_wide_rank(const Plugin& pl, const std::vector<int>& devs, con
             ts2[(size_t)r].world = W;
             ts2[(size_t)r].row_elems = rowe;
             ts2[(size_t)r].spitch = spitch;
+            ts2[(size_t)r].shared = shared ? &bar : nullptr;
+            ts2[(size_t)r].per_card = per_card;
             ths.emplace_back(gather_worker, &ts2[(size_t)r]);
         }
         for (std::thread& x : ths) x.join();
@@ -35076,7 +35277,7 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
         skip(name, (std::string("needs ") + std::to_string(world) + " gfx103x cards").c_str());
         return;
     }
-    const bool shared = dv[0] == dv[(size_t)world - 1];
+    const bool shared = st_has_shared_dev(dv, world);
     struct Shape { int64_t M, n, hc, top_k; const char* act; bool scratch; };
     std::vector<Shape> shapes;
     if (!want_gather) {
@@ -35398,7 +35599,7 @@ static void ar_rmsnorm_quant_i8_wide_case(const Plugin& pl, const std::vector<in
         skip(name, world == 4 ? "needs 4 gfx103x cards" : "needs 2 gfx103x cards");
         return;
     }
-    const bool shared = dv[0] == dv[(size_t)world - 1];
+    const bool shared = st_has_shared_dev(dv, world);
     /* Only the four-rank P2P row ends the engine's link hold; the host twin and the two-rank rows
      * leave it alone. */
     const bool releases = world == 4 && !nm_ends_with(name, "_host");
@@ -36746,7 +36947,7 @@ static void device_phase(const Plugin& pl) {
     for (const char* dt : { "i4r", "i6r" }) {
         const int kvq = kvq_of(dt);
         for (const auto& g : std::initializer_list<std::pair<const char*, int64_t>>{
-                { "gqa4_bs4", 4 }, { "gqa6_bs4", 6 }, { "gqa8_bs4", 8 }, { "gqa12", 12 } }) {
+                { "gqa3_bs4", 3 }, { "gqa4_bs4", 4 }, { "gqa6_bs4", 6 }, { "gqa8_bs4", 8 }, { "gqa12", 12 } }) {
             const int64_t vq = 64 / g.second;
             const std::string p = fmt("attn_prefill_h256_%s_%s", g.first, dt);
             const std::string d = fmt("attn_decode_h256_%s_%s", g.first, dt);
@@ -36833,6 +37034,21 @@ static void device_phase(const Plugin& pl) {
     attn_numeric_case(pl, "attn_prefill_h256_gqa2_bs4_bf16kv", 256, 2, 100, "bf16", 0, 1024, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa2_bs4_bf16kv", 256, 2, 1, "bf16", 0, 1024, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa2_bs4_bf16kv", 256, 2, 16, "bf16", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa3_bs4_bf16kv", 256, 3, 100, "bf16", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa3_bs4_bf16kv", 256, 3, 1, "bf16", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa3_bs4_bf16kv", 256, 3, 21, "bf16", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa3_bs4_fp8kv", 256, 3, 100, "fp8", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa3_bs4_fp8kv", 256, 3, 1, "fp8", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa3_bs4_fp8kv", 256, 3, 21, "fp8", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa3_bs4_fp8v4", 256, 3, 100, "fp8_v4", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa3_bs4_fp8v4", 256, 3, 1, "fp8_v4", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa3_bs4_fp8v4", 256, 3, 21, "fp8_v4", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa3_bs4_k6v4", 256, 3, 100, "k6_v4", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa3_bs4_k6v4", 256, 3, 1, "k6_v4", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa3_bs4_k6v4", 256, 3, 21, "k6_v4", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa3_bs4_i8", 256, 3, 100, "i8", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa3_bs4_i8", 256, 3, 1, "i8", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa3_bs4_i8", 256, 3, 21, "i8", 0, 2048, 4);
     attn_numeric_case(pl, "attn_prefill_h256_gqa8_i8", 256, 8, 100, "i8", 0, 1024);
     attn_numeric_case(pl, "attn_decode_h256_gqa8_i8", 256, 8, 1, "i8", 0, 1024);
     attn_numeric_case(pl, "attn_decode_h256_gqa8_i8", 256, 8, 8, "i8", 0, 2048);
@@ -37150,7 +37366,7 @@ static void device_phase(const Plugin& pl) {
     /* The int8 cache at the three ratios its gated rows exist at, E4M3 and int8 codes, and the
      * rotated quantiser (attn_paged_gate_had_quant) at the int8 cache and, at the QSA ratios, the
      * bf16 one: 3 rows the LDS merge, 24 the vectorised one. */
-    for (const char* geom : { "gqa12", "gqa6_bs4", "gqa8", "gqa2_bs4" }) {
+    for (const char* geom : { "gqa12", "gqa6_bs4", "gqa8", "gqa3_bs4", "gqa2_bs4" }) {
         for (const bool i8c : { false, true }) {
             attn_gq_fold_case(pl, 3, false, i8c, 3, geom);
             attn_gq_fold_case(pl, 24, false, i8c, 3, geom);
@@ -37162,11 +37378,19 @@ static void device_phase(const Plugin& pl) {
             attn_gq_fold_case(pl, 3, true, true, 0, geom, true);
             attn_gq_fold_case(pl, 24, true, true, 0, geom, true);
             attn_gq_fold_case(pl, 300, true, true, 0, geom, true);
-            if (!std::strcmp(geom, "gqa2_bs4")) {
+            if (!std::strcmp(geom, "gqa2_bs4") || !std::strcmp(geom, "gqa3_bs4")) {
                 attn_gq_fold_case(pl, 3, true, false, 0, geom);
                 attn_gq_fold_case(pl, 24, true, false, 0, geom);
                 attn_gq_fold_case(pl, 3, true, true, 0, geom);
                 attn_gq_fold_case(pl, 24, true, true, 0, geom);
+            }
+            if (!std::strcmp(geom, "gqa3_bs4")) {
+                for (const int kvq : { 0, 1, 2 }) {
+                    attn_gq_fold_case(pl, 3, false, false, kvq, geom);
+                    attn_gq_fold_case(pl, 24, false, false, kvq, geom);
+                    attn_gq_fold_case(pl, 3, false, true, kvq, geom);
+                    attn_gq_fold_case(pl, 24, false, true, kvq, geom);
+                }
             }
         }
     }
@@ -40197,13 +40421,12 @@ static void device_phase(const Plugin& pl) {
      * skip themselves, named for the width they need, when the box has fewer cards. With
      * R2D_SELFTEST_ONE_CARD the eight-rank exact all-reduces' pattern cases run as eight ranks on
      * the first card (ar_pattern_run); the rest still need eight cards. */
-    const std::vector<int> devs8 =
-        devs.size() < 8 && st_one_card() ? std::vector<int>(8, devs[0]) : devs;
+    const std::vector<int> devs8 = st_world_devs(devs, 8);
     for (const char* base : { "ar_oneshot_2rank_exact", "ar_gather_2rank", "ar_oneshot_3rank_exact",
                               "ar_twoshot_3rank_exact", "ar_twoshot_3rank_ti8", "ar_gather_3rank",
                               "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
                               "ar_twoshot_4rank_ti8", "ar_gather_4rank", "ar_oneshot_8rank_exact",
-                              "ar_twoshot_8rank_exact", "ar_gather_8rank" }) {
+                              "ar_twoshot_8rank_exact", "ar_twoshot_8rank_ti8", "ar_gather_8rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
             if (!sel(n.c_str())) continue;
             const int world = std::strstr(base, "8rank") ? 8
@@ -40225,14 +40448,14 @@ static void device_phase(const Plugin& pl) {
             /* Its own rows, so the sweep names them (a row the sweep never mentions is reported as
              * a coverage hole) and so `--case ar_oneshot_4rank_exact` reproduces one alone. */
             } else if (std::strstr(base, "gather")) {
-                gather_wide_rank(pl, devs, n.c_str(), world);
+                gather_wide_rank(pl, world == 8 ? devs8 : devs, n.c_str(), world);
             } else if (std::strstr(base, "ti8")) {
-                ar_wide_ti8(pl, devs, n.c_str(), world);
+                ar_wide_ti8(pl, world == 8 ? devs8 : devs, n.c_str(), world);
             } else if (std::strstr(base, "twoshot")) {
                 ar_wide_pattern(pl, world == 8 ? devs8 : devs, n.c_str(), world);
                 if (world == 8) ar_wide_weighted(pl, devs8, n.c_str());
             } else {
-                ar_wide_rank(pl, devs, n.c_str(), world);
+                ar_wide_rank(pl, world == 8 ? devs8 : devs, n.c_str(), world);
                 /* The one-shot through the same per-element oracle: both rows of the op agree
                  * with it, so they agree with each other at every size either could be given. */
                 ar_wide_pattern(pl, world == 8 ? devs8 : devs, n.c_str(), world);

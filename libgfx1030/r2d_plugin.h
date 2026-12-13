@@ -358,6 +358,31 @@ int     r2d_rad_attn_decode_h256_gqa2_bs4_i8(const RadArgs*, RadStream);
 int     r2d_rad_attn_decode_gq_h256_gqa2_bs4_i8(const RadArgs*, RadStream);
 int     r2d_rad_attn_decode_ghq_h256_gqa2_bs4_i8(const RadArgs*, RadStream);
 int64_t r2d_rad_attn_decode_h256_gqa2_bs4_i8_scratch(const RadArgs*);
+int     r2d_rad_attn_prefill_h256_gqa3_bs4_fp8(const RadArgs*, RadStream);
+int     r2d_rad_attn_prefill_h256_gqa3_bs4_bf16(const RadArgs*, RadStream);
+int64_t r2d_rad_attn_prefill_h256_gqa3_bs4_scratch(const RadArgs*);
+int     r2d_rad_attn_decode_h256_gqa3_bs4_fp8(const RadArgs*, RadStream);
+int     r2d_rad_attn_decode_h256_gqa3_bs4_bf16(const RadArgs*, RadStream);
+int     r2d_rad_attn_decode_gq_h256_gqa3_bs4_fp8(const RadArgs*, RadStream);
+int     r2d_rad_attn_decode_gq_h256_gqa3_bs4_bf16(const RadArgs*, RadStream);
+int     r2d_rad_attn_decode_ghq_h256_gqa3_bs4_bf16(const RadArgs*, RadStream);
+int64_t r2d_rad_attn_decode_h256_gqa3_bs4_scratch(const RadArgs*);
+int     r2d_rad_attn_prefill_h256_gqa3_bs4_fp8v4(const RadArgs*, RadStream);
+int64_t r2d_rad_attn_prefill_h256_gqa3_bs4_fp8v4_scratch(const RadArgs*);
+int     r2d_rad_attn_decode_h256_gqa3_bs4_fp8v4(const RadArgs*, RadStream);
+int     r2d_rad_attn_decode_gq_h256_gqa3_bs4_fp8v4(const RadArgs*, RadStream);
+int64_t r2d_rad_attn_decode_h256_gqa3_bs4_fp8v4_scratch(const RadArgs*);
+int     r2d_rad_attn_prefill_h256_gqa3_bs4_k6v4(const RadArgs*, RadStream);
+int64_t r2d_rad_attn_prefill_h256_gqa3_bs4_k6v4_scratch(const RadArgs*);
+int     r2d_rad_attn_decode_h256_gqa3_bs4_k6v4(const RadArgs*, RadStream);
+int     r2d_rad_attn_decode_gq_h256_gqa3_bs4_k6v4(const RadArgs*, RadStream);
+int64_t r2d_rad_attn_decode_h256_gqa3_bs4_k6v4_scratch(const RadArgs*);
+int     r2d_rad_attn_prefill_h256_gqa3_bs4_i8(const RadArgs*, RadStream);
+int64_t r2d_rad_attn_prefill_h256_gqa3_bs4_i8_scratch(const RadArgs*);
+int     r2d_rad_attn_decode_h256_gqa3_bs4_i8(const RadArgs*, RadStream);
+int     r2d_rad_attn_decode_gq_h256_gqa3_bs4_i8(const RadArgs*, RadStream);
+int     r2d_rad_attn_decode_ghq_h256_gqa3_bs4_i8(const RadArgs*, RadStream);
+int64_t r2d_rad_attn_decode_h256_gqa3_bs4_i8_scratch(const RadArgs*);
 int     r2d_rad_attn_prefill_h256_gqa4_bs4_bf16(const RadArgs*, RadStream);
 int64_t r2d_rad_attn_prefill_h256_gqa4_bs4_scratch(const RadArgs*);
 int     r2d_rad_attn_decode_h256_gqa4_bs4_bf16(const RadArgs*, RadStream);
@@ -390,6 +415,8 @@ int     r2d_rad_attn_decode_h256_gqa##G##_##TAG(const RadArgs*, RadStream);     
 int     r2d_rad_attn_decode_gq_h256_gqa##G##_##TAG(const RadArgs*, RadStream);                   \
 int     r2d_rad_attn_decode_ghq_h256_gqa##G##_##TAG(const RadArgs*, RadStream);                  \
 int64_t r2d_rad_attn_decode_h256_gqa##G##_##TAG##_scratch(const RadArgs*);
+R2D_ROT_DECL(3_bs4, i4r)
+R2D_ROT_DECL(3_bs4, i6r)
 R2D_ROT_DECL(4_bs4, i4r)
 R2D_ROT_DECL(4_bs4, i6r)
 R2D_ROT_DECL(6, i4r)
@@ -579,6 +606,7 @@ int  r2d_rad_ar_twoshot_4rank_exact(const RadArgs*, RadStream);
 int  r2d_rad_ar_twoshot_8rank_exact(const RadArgs*, RadStream);
 int  r2d_rad_ar_twoshot_3rank_ti8  (const RadArgs*, RadStream);
 int  r2d_rad_ar_twoshot_4rank_ti8  (const RadArgs*, RadStream);
+int  r2d_rad_ar_twoshot_8rank_ti8  (const RadArgs*, RadStream);
 /* The fused all-reduce + norm shares the IPC set, so it shares init/fini. */
 int  r2d_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int  r2d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);

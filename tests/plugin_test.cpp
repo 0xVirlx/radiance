@@ -103,6 +103,13 @@ std::string libr4d() {
     return "";
 }
 
+std::string libgfx1030() {
+    const std::string so = home() + "/kernels/libgfx1030.so";
+    if (access(so.c_str(), R_OK) == 0) return so;
+    radtest::skip("no %s (this build targets no RDNA2 card)", so.c_str());
+    return "";
+}
+
 /* The reason select() gives for a refusal, which is the miss column of §16's table. */
 std::string refusal(Registry& r, const char* op, const Geometry& g, int domain = RAD_DOMAIN_DEVICE) {
     SelectionTrace t;
@@ -1697,6 +1704,86 @@ TEST(registry_share_preserves_multi_device_code_filter) {
     base.close();
     CHECK_OK(base.load_dir(kernels_dir(), { "radtest_base" }));
     CHECK(base.plugin_runs_on_device(0));
+}
+
+TEST(libgfx1030_resolves_tp8_all_reduce_gather_and_gqa3_bs4) {
+    const std::string so = libgfx1030();
+    if (so.empty()) return;
+    Registry r;
+    CHECK(r.load_plugin(so, 0) >= 0);
+
+    const int64_t width = 2560, chunk = 2048;
+    for (int p2p : { 1, 0 }) {
+        r.set_device_fact(RAD_FACT_P2P, p2p);
+        const std::string suf = p2p ? "" : "_host";
+
+        auto ar_bands = [&](int exact, const char* dtype, int overlap) {
+            Geometry g;
+            g.set_i("world_size", 8);
+            g.set_s("dtype", dtype);
+            g.set_i("exact", exact);
+            g.set_i("min_bytes", 128 * 1024);
+            if (overlap) g.set_i("overlap", 1);
+            return r.build_bands("all_reduce", "numel", width, chunk * width, g);
+        };
+        for (const char* dt : { "bf16", "f32" }) {
+            for (int ov : { 0, 1 }) {
+                const auto b = ar_bands(1, dt, ov);
+                CHECK_EQ(band_names(b),
+                         "8192:ar_oneshot_8rank_exact" + suf +
+                         " 524288:ar_twoshot_8rank_exact" + suf +
+                         " 5242880:ar_twoshot_8rank_exact" + suf + " ");
+            }
+        }
+        for (int ov : { 0, 1 }) {
+            const auto b = ar_bands(0, "bf16", ov);
+            CHECK_EQ(band_names(b),
+                     "8192:ar_twoshot_8rank_ti8" + suf +
+                     " 524288:ar_twoshot_8rank_ti8" + suf +
+                     " 5242880:ar_twoshot_8rank_ti8" + suf + " ");
+        }
+        for (const char* dt : { "bf16", "f32" }) {
+            Geometry g;
+            g.set_i("world_size", 8);
+            g.set_s("dtype", dt);
+            const auto b = r.build_bands("all_gather", "numel", 2048, 8192, g);
+            REQUIRE_EQ(b.size(), 1u);
+            REQUIRE(b[0].dom[RAD_DOMAIN_DEVICE]);
+            CHECK_EQ(picked(b[0].dom[RAD_DOMAIN_DEVICE].row), "ar_gather_8rank" + suf);
+        }
+    }
+
+    for (const char* kv : { "bf16", "fp8_e4m3", "fp8_v4", "k6_v4", "i8", "i4r", "i6r" }) {
+        Geometry g;
+        g.set_i("head_dim", 256);
+        g.set_i("gqa", 3);
+        g.set_i("block_size", 4);
+        g.set_i("causal", 1);
+        g.set_i("window", 0);
+        g.set_i("n_head", 3);
+        g.set_i("max_seqs", 2);
+        g.set_i("max_ctx", 65536);
+        g.set_s("q_dtype", "bf16");
+        g.set_s("kv_dtype", kv);
+        const auto pb = r.build_bands("attn_paged", "q_len", 1, 2048, g);
+        REQUIRE(!pb.empty());
+        for (const Band& b : pb) CHECK(b.dom[RAD_DOMAIN_DEVICE]);
+
+        Geometry gq = g;
+        gq.set_i("q_len", 1);
+        gq.set_i("group", 128);
+        gq.set_s("act", "sigmoid");
+        const auto gqb = r.build_bands("attn_paged_gate_quant", "", 1, 1, gq);
+        REQUIRE_EQ(gqb.size(), 1u);
+        CHECK(gqb[0].dom[RAD_DOMAIN_DEVICE]);
+
+        if (!std::strcmp(kv, "bf16") || !std::strcmp(kv, "i8") ||
+            !std::strcmp(kv, "i4r") || !std::strcmp(kv, "i6r")) {
+            const auto ghqb = r.build_bands("attn_paged_gate_had_quant", "", 1, 1, gq);
+            REQUIRE_EQ(ghqb.size(), 1u);
+            CHECK(ghqb[0].dom[RAD_DOMAIN_DEVICE]);
+        }
+    }
 }
 
 RAD_TEST_MAIN()

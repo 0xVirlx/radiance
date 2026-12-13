@@ -16099,6 +16099,78 @@ TEST(qwen4_moe_35b_a3b_declares_at_tp8_with_ep_and_odd_protected_experts) {
     }
 }
 
+TEST(qwen4exp_flashnext_declares_at_tp8_with_gqa3_and_ep) {
+    RadModelMeta fn = qwen4exp_meta();
+    const RadEncoding iqr_tq = [] {
+        RadEncoding tq{};
+        rad_enc_clear(&tq);
+        rad_enc_copy_str(tq.scheme, "trellis");
+        rad_enc_add_plane(&tq, "codes", RAD_U4, 1, 1);
+        rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+        tq.plane[t].block[0] = 128;
+        rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(tq.transform, "fwht128");
+        return tq;
+    }();
+    const RadEncoding r8 = fwht_enc(RAD_I8);
+
+    for (int lossy : { 0, 1 }) {
+        for (int rank = 0; rank < 8; ++rank) {
+            RadBuilder graph;
+            graph.kv_block = 4;
+            graph.encs = {
+                { "ffn_gate_up_exps", iqr_tq },
+                { "ffn_down_exps", iqr_tq },
+            };
+            add_q4_trunk_encs(graph, r8);
+
+            RadBuildCtx build = build_ctx(rank, 8);
+            build.max_tok = 64; build.max_seqs = 2; build.max_spec = 3; build.max_ctx = 65536;
+            build.tp_wire_lossy = lossy;
+            build.kv_dtype = RAD_I8;
+            REQUIRE_EQ(qwen4exp_fp8::declare(&graph, &fn, &build), RAD_OK);
+
+            const auto& gm = qwen4exp_fp8::g_model[rad_build_slot(&build)];
+            CHECK_EQ(gm.g.gqa(), (int64_t)3);
+            CHECK_EQ(gm.g.n_head, (int64_t)3);
+            CHECK_EQ(gm.g.n_head_kv, (int64_t)1);
+            CHECK_EQ(gm.moecfg.n_expert, (int64_t)64);
+            CHECK_EQ(gm.moecfg.expert_base, (int64_t)rank * 64);
+
+            bool saw_attn_gqa3 = false, saw_ghq_gqa3 = false, saw_ar8 = false;
+            for (const auto& o : graph.ops) {
+                if (o.op == "attn_paged" || o.op == "attn_paged_gate_had_quant") {
+                    const RecParam* pg = param(&o, "gqa");
+                    const RecParam* pb = param(&o, "block_size");
+                    const RecParam* ph = param(&o, "head_dim");
+                    REQUIRE(pg && pb && ph);
+                    CHECK_EQ(pg->ival, 3);
+                    CHECK_EQ(pb->ival, 4);
+                    CHECK_EQ(ph->ival, 256);
+                    if (o.op == "attn_paged") saw_attn_gqa3 = true;
+                    else saw_ghq_gqa3 = true;
+                } else if (o.op == "all_reduce") {
+                    const RecParam* pw = param(&o, "world_size");
+                    REQUIRE(pw != nullptr);
+                    CHECK_EQ(pw->ival, 8);
+                    saw_ar8 = true;
+                }
+            }
+            CHECK(saw_attn_gqa3);
+            CHECK(saw_ghq_gqa3);
+            CHECK(saw_ar8);
+
+            if (rank == 0 || rank == 7) {
+                const auto k = kit(graph, {}, { 16 }, 4096);
+                const auto v = run_passes(graph, qwen4exp_fp8::step, { k.get() }, rank, 8);
+                CHECK_PASSES(graph, v);
+            }
+        }
+    }
+}
+
 /* Where gated_had_quant_fp8 is not served, a four-bit routed down projection's input is made by
  * silu_mul into the bf16 plane and had_quant_act_fp8 from it, into the rotated codes the fused op
  * writes. */
