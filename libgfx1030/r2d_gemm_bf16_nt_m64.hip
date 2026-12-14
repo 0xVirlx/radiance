@@ -270,6 +270,69 @@ typedef float        bf_sk_v2f __attribute__((ext_vector_type(2)));
 typedef unsigned int bf_sk_v2u __attribute__((ext_vector_type(2)));
 typedef __attribute__((address_space(1))) const r2d_u32x4* bf_sk_g4u;
 typedef __attribute__((address_space(1))) const bf_sk_v2u* bf_sk_g2u;
+__device__ __forceinline__ float bf_sk_fdot2(unsigned int a, unsigned int b, float c) {
+  return __builtin_amdgcn_fdot2(__builtin_bit_cast(bf_f16x2, a),
+                                __builtin_bit_cast(bf_f16x2, b), c, false);
+}
+
+__global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(4, 10)))
+void r2d_gemm_bf16_pf_n1_kernel(
+    const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
+    __hip_bfloat16* __restrict__ C, int M, int K) {
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  const int m0 = (int)blockIdx.y * 16 + wave * 4;
+  if (m0 >= M) return;
+
+  const unsigned short* ap[4] = {
+    A + (size_t)m0 * K + lane * 8,
+    A + (size_t)min(m0 + 1, M - 1) * K + lane * 8,
+    A + (size_t)min(m0 + 2, M - 1) * K + lane * 8,
+    A + (size_t)min(m0 + 3, M - 1) * K + lane * 8
+  };
+  const unsigned short* wp = W + lane * 8;
+  float acc[4] = { 0.f, 0.f, 0.f, 0.f };
+  int k = lane * 8;
+  if (k < K) {
+    r2d_u32x4 ra[4] = {
+      *(bf_sk_g4u)ap[0], *(bf_sk_g4u)ap[1], *(bf_sk_g4u)ap[2], *(bf_sk_g4u)ap[3]
+    };
+    r2d_u32x4 rw = *(bf_sk_g4u)wp;
+    for (;;) {
+      const int kn = k + 256;
+      r2d_u32x4 ra_n[4]{}, rw_n{};
+      if (kn < K) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ra_n[i] = *(bf_sk_g4u)(ap[i] + 256);
+        rw_n = *(bf_sk_g4u)(wp + 256);
+      }
+      const unsigned int w0 = bf2_to_f16x2(rw[0]);
+      const unsigned int w1 = bf2_to_f16x2(rw[1]);
+      const unsigned int w2 = bf2_to_f16x2(rw[2]);
+      const unsigned int w3 = bf2_to_f16x2(rw[3]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        acc[i] = bf_sk_fdot2(bf2_to_f16x2(ra[i][0]), w0, acc[i]);
+        acc[i] = bf_sk_fdot2(bf2_to_f16x2(ra[i][1]), w1, acc[i]);
+        acc[i] = bf_sk_fdot2(bf2_to_f16x2(ra[i][2]), w2, acc[i]);
+        acc[i] = bf_sk_fdot2(bf2_to_f16x2(ra[i][3]), w3, acc[i]);
+      }
+      if (kn >= K) break;
+      k = kn;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        ap[i] += 256;
+        ra[i] = ra_n[i];
+      }
+      wp += 256;
+      rw = rw_n;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float s = r2d_wave_sum(acc[i]);
+    if (lane == 0 && m0 + i < M) C[m0 + i] = (__hip_bfloat16)s;
+  }
+}
 
 template <int BM_S, int BN_S, bool SPLIT>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
@@ -349,11 +412,11 @@ void r2d_gemm_bf16_pf_skinny_n_kernel(
 
 template <bool SPLIT>
 __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(4, 8)))
-void r2d_gemm_bf16_pf_16x32_kernel(
+void r2d_gemm_bf16_pf_16x32_fdot2_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
     __hip_bfloat16* __restrict__ C, int M, int K, int N, int spk) {
-  __shared__ __attribute__((aligned(16))) float sA[2][32][18];
-  __shared__ __attribute__((aligned(16))) float sW[2][32][32];
+  __shared__ __attribute__((aligned(16))) unsigned int sA[2][16][18];
+  __shared__ __attribute__((aligned(16))) unsigned int sW[2][16][32];
 
   const int tid = threadIdx.x;
   const int m0 = (int)blockIdx.y * 16;
@@ -382,15 +445,11 @@ void r2d_gemm_bf16_pf_16x32_kernel(
 
   auto store_lds = [&](int buf, const bf_sk_v2u& ta, const r2d_u32x4& tw) {
 #pragma unroll
-    for (int d = 0; d < 2; ++d) {
-      sA[buf][ak * 4 + 2 * d + 0][ar] = bf16w_lo(ta[d]);
-      sA[buf][ak * 4 + 2 * d + 1][ar] = bf16w_hi(ta[d]);
-    }
+    for (int d = 0; d < 2; ++d)
+      sA[buf][ak * 2 + d][ar] = bf2_to_f16x2(ta[d]);
 #pragma unroll
-    for (int d = 0; d < 4; ++d) {
-      sW[buf][wk * 8 + 2 * d + 0][wcol] = bf16w_lo(tw[d]);
-      sW[buf][wk * 8 + 2 * d + 1][wcol] = bf16w_hi(tw[d]);
-    }
+    for (int d = 0; d < 4; ++d)
+      sW[buf][wk * 4 + d][wcol] = bf2_to_f16x2(tw[d]);
   };
 
   {
@@ -412,21 +471,22 @@ void r2d_gemm_bf16_pf_16x32_kernel(
   int left = spk;
   for (int kt = 0; kt < nk; ++kt) {
     const int buf = kt & 1;
+#pragma unroll 1
+    for (int kg = 0; kg < 4; ++kg) {
+      const int wsw = kg << 3;
+      const unsigned int* pa = &sA[buf][kg * 4][m_loc];
+      const unsigned int* pw = &sW[buf][kg * 4][n_loc ^ wsw];
 #pragma unroll
-    for (int kh = 0; kh < 2; ++kh) {
-#pragma unroll 2
-      for (int kk = 0; kk < 16; ++kk) {
-        const int k = kh * 16 + kk;
-        const int wsw = (k >> 3) << 3;
-        const bf_sk_v2f a2 = *(const bf_sk_v2f*)&sA[buf][k][m_loc];
-        const bf_sk_v2f w2 = *(const bf_sk_v2f*)&sW[buf][k][n_loc ^ wsw];
-        acc[0][0] = __builtin_fmaf(a2[0], w2[0], acc[0][0]);
-        acc[0][1] = __builtin_fmaf(a2[0], w2[1], acc[0][1]);
-        acc[1][0] = __builtin_fmaf(a2[1], w2[0], acc[1][0]);
-        acc[1][1] = __builtin_fmaf(a2[1], w2[1], acc[1][1]);
+      for (int kh = 0; kh < 4; ++kh) {
+        const bf_sk_v2u a2 = *(const bf_sk_v2u*)(pa + kh * 18);
+        const bf_sk_v2u w2 = *(const bf_sk_v2u*)(pw + kh * 32);
+        acc[0][0] = bf_sk_fdot2(a2[0], w2[0], acc[0][0]);
+        acc[0][1] = bf_sk_fdot2(a2[0], w2[1], acc[0][1]);
+        acc[1][0] = bf_sk_fdot2(a2[1], w2[0], acc[1][0]);
+        acc[1][1] = bf_sk_fdot2(a2[1], w2[1], acc[1][1]);
       }
       if constexpr (SPLIT) {
-        if (--left == 0) {
+        if ((kg & 1) && --left == 0) {
           left = spk;
 #pragma unroll
           for (int im = 0; im < 2; ++im)
@@ -499,18 +559,21 @@ extern "C" int r2d_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
       auto Wp = (const unsigned short*)r2d_addr(g.b);
       auto baseC = (__hip_bfloat16*)r2d_addr(g.y);
       hipStream_t st = (hipStream_t)s;
-      const int rt = g.N > 8 ? 16 : 32;
-      const int ct = g.N > 8 ? 32 : 8;
+      const int rt = (g.N == 1) ? 16 : (g.N > 8 ? 16 : 32);
+      const int ct = (g.N == 1) ? 1 : (g.N > 8 ? 32 : 8);
       const int chunk = r2d_bf16_gemm_chunk_rows(g.M, g.N, g.K, rt, ct);
       if (!chunk) return R2D_NO(RAD_E_SHAPE);
       for (int64_t m0 = 0; m0 < g.M; m0 += chunk) {
         const int mm = (int)std::min<int64_t>(chunk, g.M - m0);
         auto Ap = baseA + m0 * g.K;
         auto Cp = baseC + m0 * g.N;
-        if (g.N > 8) {
+        if (g.N == 1) {
           dim3 grid(1, (unsigned)((mm + 15) / 16));
-          if (split) hipLaunchKernelGGL((r2d_gemm_bf16_pf_16x32_kernel<true>),  grid, 128, 0, st, Ap, Wp, Cp, mm, (int)g.K, (int)g.N, spk);
-          else       hipLaunchKernelGGL((r2d_gemm_bf16_pf_16x32_kernel<false>), grid, 128, 0, st, Ap, Wp, Cp, mm, (int)g.K, (int)g.N, spk);
+          hipLaunchKernelGGL(r2d_gemm_bf16_pf_n1_kernel, grid, 128, 0, st, Ap, Wp, Cp, mm, (int)g.K);
+        } else if (g.N > 8) {
+          dim3 grid(1, (unsigned)((mm + 15) / 16));
+          if (split) hipLaunchKernelGGL((r2d_gemm_bf16_pf_16x32_fdot2_kernel<true>),  grid, 128, 0, st, Ap, Wp, Cp, mm, (int)g.K, (int)g.N, spk);
+          else       hipLaunchKernelGGL((r2d_gemm_bf16_pf_16x32_fdot2_kernel<false>), grid, 128, 0, st, Ap, Wp, Cp, mm, (int)g.K, (int)g.N, spk);
         } else {
           dim3 grid(1, (unsigned)((mm + 31) / 32));
           if (split) hipLaunchKernelGGL((r2d_gemm_bf16_pf_skinny_n_kernel<32, 8, true>),  grid, 256, 0, st, Ap, Wp, Cp, mm, (int)g.K, (int)g.N, spk);

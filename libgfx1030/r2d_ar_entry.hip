@@ -761,6 +761,12 @@ extern "C" void r2d_ar_gather_4rank(long peer_scratch0, long peer_scratch1, long
                                     long dtype, long rank, long row_elems, long stream,
                                     long nblocks, long nthreads, long drain, long acq, long pub,
                                     long gate, long gate_ctr, long dpitch, long spitch, long chain);
+extern "C" void r2d_ar_gather_4rank_coarse(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2, long my_scratch,
+    long my_flags, long seq_ctrs, long slot_stride16, long inp, long out,
+    long n_elem, long dtype, long rank, long row_elems, long stream,
+    long nblocks, long gate, long dpitch, long spitch);
 extern "C" void r2d_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                     long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                     long peer_scratch6, long peer_flags0, long peer_flags1,
@@ -878,6 +884,21 @@ extern "C" int r2d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     /* One handshake, placement after it local: the release is the one-shot's. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const long chain = ar_chain(a, c.numel);
+    if (!in->host && in->my_scratch_coarse != 0 &&
+        (long long)c.numel * in->esize >= 65536 && !chain) {
+        R2dArCfg cfgv;
+        r2d_cfg_ar(a, &cfgv);
+        const int nb = cfgv.nblocks > 0 ? cfgv.nblocks : 16;
+        R2D_TRY("ar_gather_4rank_coarse",
+            r2d_ar_gather_4rank_coarse(
+                in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
+                in->peer_scratch_coarse[2], in->peer_flags[0], in->peer_flags[1],
+                in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
+                in->slot16, c.inp, c.out, c.numel, in->dtype, in->rank, (long)row,
+                (long)(uintptr_t)s, nb, early, (long)dpitch, (long)spitch));
+        return early ? RAD_LINK_ENDED : RAD_OK;
+    }
     R2D_TRY("ar_gather_4rank",
         r2d_ar_gather_4rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                             in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
@@ -885,7 +906,7 @@ extern "C" int r2d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
                             c.inp, c.out, c.numel, in->dtype, in->rank, (long)row,
                             (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq, c.pub,
                             early, early ? in->gate_ctr : 0L, (long)dpitch, (long)spitch,
-                            ar_chain(a, c.numel)));
+                            chain));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 

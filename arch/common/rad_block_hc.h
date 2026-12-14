@@ -180,7 +180,13 @@ struct HyperConn {
                && prev.w.inj == inj_prev && prev.w.x.x == w.x.x && prev.w.h == w.h
                && (c.read_rows <= 0 || T <= c.read_rows) && (cut <= 0 || cut >= T);
     }
-    void wread(RadCtx* c_, int64_t T) const;
+    bool wread_takes_piece(const HyperConn& prev, int64_t T, int64_t rows) const {
+        return op_wread && rows >= 1 && rows <= wread_rows && prev.op_write && !prev.takes_ar(T)
+               && prev.w.inj == inj_prev && prev.w.x.x == w.x.x && prev.w.h == w.h
+               && (c.read_rows <= 0 || rows <= c.read_rows);
+    }
+    void wread(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
+    void wread(RadCtx* c_, int64_t T) const { wread(c_, T, 0, T); }
 
     void read (RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
     void write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
@@ -447,24 +453,25 @@ inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t ro
     return RAD_OK;
 }
 
-/* The previous connection's write and this read over rows [0, T) in one op; `x` holds the previous
- * block's output on entry (the buffer both connections share). */
-inline void HyperConn::wread(RadCtx* c_, int64_t T) const {
+/* The previous connection's write and this read over rows [r0, r0 + rows) in one op; `x` holds
+ * the previous block's output on entry (the buffer both connections share). */
+inline void HyperConn::wread(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const {
+    (void)T;
     const int64_t HN = hn();
-    RAD_ISSUE_N(c_, op_wread, T,
-                brow_slice(w.h, 0, T, HN), RAD_W(w_norm), RAD_W(w_down), RAD_W(w_up),
+    RAD_ISSUE_N(c_, op_wread, rows,
+                brow_slice(w.h, r0, rows, HN), RAD_W(w_norm), RAD_W(w_down), RAD_W(w_up),
                 RAD_W(w_inj),
-                brow_slice(w.x.x, 0, T, g.n_embd),
-                brow_slice(w.inj, 0, T, c.hc),
-                c.quant  ? brow_slice(xrot ? pq : c.codes_i8 ? w.x.q8 : w.x.q, 0, T,
+                brow_slice(w.x.x, r0, rows, g.n_embd),
+                brow_slice(w.inj, r0, rows, c.hc),
+                c.quant  ? brow_slice(xrot ? pq : c.codes_i8 ? w.x.q8 : w.x.q, r0, rows,
                                       g.n_embd) : RAD_NONE,
-                c.quant  ? brow_slice(xrot ? ps : c.codes_i8 ? w.x.s8 : w.x.s, 0, T,
+                c.quant  ? brow_slice(xrot ? ps : c.codes_i8 ? w.x.s8 : w.x.s, r0, rows,
                                       scale_groups(g.n_embd)) : RAD_NONE,
-                (c.rotate || xrot) ? brow_slice(xrot ? w.x.q8 : w.rq, 0, T, g.n_embd)
+                (c.rotate || xrot) ? brow_slice(xrot ? w.x.q8 : w.rq, r0, rows, g.n_embd)
                                    : RAD_NONE,
-                (c.rotate || xrot) ? brow_slice(xrot ? w.x.s8 : w.rs, 0, T,
+                (c.rotate || xrot) ? brow_slice(xrot ? w.x.s8 : w.rs, r0, rows,
                                                 scale_groups(g.n_embd)) : RAD_NONE,
-                brow_slice(inj_prev, 0, T, c.hc));
+                brow_slice(inj_prev, r0, rows, c.hc));
 }
 
 inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const {

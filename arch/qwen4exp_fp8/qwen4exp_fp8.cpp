@@ -221,7 +221,7 @@ struct Model {
     rad_buf b_ab = 0, b_gq = 0, b_gk = 0, b_gv = 0, b_gdec = 0, b_beta = 0, b_kkt = 0;
 
     /* the routed feed-forward's */
-    rad_buf b_rlogits = 0, b_eids = 0, b_ew = 0, b_sorted = 0, b_eoff = 0, b_ecnt = 0;
+    rad_buf b_rlogits = 0, b_eids = 0, b_ew = 0, b_eids_part = 0, b_ew_part = 0, b_sorted = 0, b_eoff = 0, b_ecnt = 0;
     rad_buf b_egu = 0, b_edn = 0, b_emoe = 0, b_sgu = 0, b_sout = 0, b_sgate = 0;
     ActQ  a_eff{}, a_sff{};
     /* The rotated codes of the block input, for the routed arm only: `q` and `s` are used and `x`
@@ -253,6 +253,7 @@ struct Model {
     HyperConn mixer;            /* the 97th connection: no write half */
     /* Whether this rank has said that it pipelines a prefill step (step_pipelined), once. */
     bool      pipe_noted = false;
+    bool      last_trunk_prefill = false;
     /* Whether the deployment spans (RadBuildCtx::max_mixed_tok below a max_tok wider than a MoE
      * pass): a step wider than a pass is then one sequence, the connections read it a pass at a
      * time and the indexer scores it in windows. `pipe_on` adds ranks whose blocks issue their own
@@ -991,7 +992,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * activation by 256 bytes, which on Flash-Next at four ranks slows the MoE gather by 73 % and
      * a prefill by 3 %. Every step that reads it rewrites it (pipe_bounds). */
     if (m.span_on)
-        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {4});
+        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {6});
     /* Under a span every connection reads a step wider than a pass a pass at a time
      * (HyperConn::read_pieces, and the pipelined step's own reads), so the reads are declared no
      * wider than a pass and their scratch is sized for that band. */
@@ -1080,6 +1081,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               { g.max_tok, m.qsacfg.topk + 1 });
         m.qsaw.nsel  = decl_b(b, nm.f("qsa_nsel"),  RAD_I32, { g.max_tok });
         m.qsaw.sequ  = decl_b(b, nm.f("qsa_sequ"),  RAD_I32, { g.max_tok });
+        if (g.world > 1) {
+            const int64_t qpart = (g.max_tok + g.world - 1) / g.world;
+            m.qsaw.sel_part  = decl_b(b, nm.f("qsa_sel_part"),  RAD_I32, { qpart, m.qsacfg.topk + 1 });
+            m.qsaw.nsel_part = decl_b(b, nm.f("qsa_nsel_part"), RAD_I32, { qpart });
+            m.qsaw.sequ_part = decl_b(b, nm.f("qsa_sequ_part"), RAD_I32, { qpart });
+            m.qsaw.k_part    = decl_b(b, nm.f("qsa_k_part"),    g.act_dtype, { qpart, m.qsacfg.head_dim });
+            m.qsaw.k_all     = decl_b(b, nm.f("qsa_k_all"),     g.act_dtype, { g.max_tok, m.qsacfg.head_dim });
+            if (!m.qsaw.k_part || !m.qsaw.k_all) return RAD_E_INVAL;
+        }
         if (m.qsaw.qk && m.qsaw.stage && m.qsaw.page && m.qsaw.bpos && m.qsaw.nc) {
             /* What store_keys reads and writes is in use behind the attention's launches when a
              * layer's keys are deferred behind them (QsaSide), past the last use the linear order
@@ -1123,6 +1133,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_rlogits = decl_b(b, nm.f("moe_logits"), g.act_dtype, {T, m.moecfg.n_expert_all});
     m.b_eids    = decl_b(b, nm.f("moe_ids"),    RAD_I32,     {T, m.moecfg.top_k});
     m.b_ew      = decl_b(b, nm.f("moe_ew"),     g.act_dtype, {T, m.moecfg.top_k});
+    if (g.world > 1 && m.moecfg.rows >= 4 * g.world) {
+        const int64_t rpart = m.moecfg.rows / g.world;
+        m.b_eids_part = decl_b(b, nm.f("moe_ids_part"), RAD_I32,     {rpart, m.moecfg.top_k});
+        m.b_ew_part   = decl_b(b, nm.f("moe_ew_part"),  g.act_dtype, {rpart, m.moecfg.top_k});
+    }
     m.b_eoff    = decl_b(b, nm.f("moe_eoff"),   RAD_I32,     {m.moecfg.n_expert + 1});
     /* PERSIST, not transient. `moe_scatter` writes the per-expert histogram and no declared op
      * reads it (rad_route_report is a handoff, not an op), so as a transient liveness would let a
@@ -1288,7 +1303,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     MoeQ::Wire mw{};
     mw.x = m.b_h; mw.h = m.a_x; mw.hr = m.a_hr;
     mw.logits = m.b_rlogits; mw.ids = m.b_eids; mw.ew = m.b_ew;
-    mw.sorted = m.b_sorted;  mw.eoff = m.b_eoff; mw.ecnt = m.b_ecnt;
+    mw.ids_part = m.b_eids_part; mw.ew_part = m.b_ew_part;
+    mw.sorted = m.b_sorted; mw.eoff = m.b_eoff; mw.ecnt = m.b_ecnt;
     mw.ecnt_pitch = m.moecfg.n_expert_all;
     mw.egu = m.b_egu; mw.eff = m.a_eff; mw.edn = m.b_edn; mw.moe = m.b_emoe;
     mw.sgu = m.b_sgu; mw.sff = m.a_sff; mw.sout = m.b_sout; mw.sgate = m.b_sgate;
@@ -1394,7 +1410,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* The previous layer's feed-forward write folded into this read (hc_write_read) at decode
          * heights. RADIANCE_HC_WRITE_READ=0 keeps the pair. */
         if (l > 0 && hc_wread_on())
-            RAD_ARCH_TRY(lay.hc_mix.declare_wread(b, m.b_inj2, kHcWreadRows));
+            RAD_ARCH_TRY(lay.hc_mix.declare_wread(b, m.b_inj2, std::max(kHcWreadRows, m.piece_rows)));
 
         /* `Src::norm = nullptr` is the blocks' "input already normed and quantised" mode, and
          * `add_out = false` stops them adding into the stream; the connection's write half does
@@ -1529,7 +1545,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.hc_ffn.declare(b, nm, g, nm.f("blk.%lld.ffn_hc", (long long)l),
                                         fcfg, fw, ffns));
         if (hc_wread_on())
-            RAD_ARCH_TRY(lay.hc_ffn.declare_wread(b, m.b_inj, kHcWreadRows));
+            RAD_ARCH_TRY(lay.hc_ffn.declare_wread(b, m.b_inj, std::max(kHcWreadRows, m.piece_rows)));
 
         MoeQ::Src ms{};
         ms.cfg              = m.moecfg;
@@ -1959,9 +1975,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  * including the embedding's; none carries an arrival counter; and the one buffer it touches is out
  * of the sharing pool (declare). The collectives there are declared at `overlap` 1, whose rows
  * leave the CUs to the work beside them. */
-static bool pipelined(const Model& m, int64_t T) {
+static bool pipelined(const Model& m, const RadBatch* batch) {
+    const int64_t T = batch->n_tok;
     const int64_t R = m.piece_rows;
-    if (!m.pipe_on || R <= 0 || T <= R) return false;
+    if (!m.pipe_on || R <= 0) return false;
+    if (T <= R &&
+        !(T >= 1024 && batch->phase == RAD_PHASE_PREFILL && batch->n_seq == 1 &&
+          batch->n_tok_decode == 0 && batch->ckpt_cut <= 0))
+        return false;
     if (m.moecfg.calib || m.calib.on || dbg_resid_on() || !m.op_embed_ar) return false;
     for (const Layer& l : m.layers) {
         if (!(l.full ? l.attn.issues_ar(T) : l.gdn.issues_ar(T))) return false;
@@ -1991,14 +2012,26 @@ static void mix_ar_piece(void* u, int64_t r0, int64_t n) {
  * step's cu_seqlens. Both are issued on the step's stream ahead of every layer by each step of one
  * sequence wider than a pass, since the buffer is a transient (declare). Null where no step can be
  * wider than a pass (no b_pipe_cu) or the pinned copy could not be allocated. */
+static inline int64_t pipe_piece_rows(int64_t T, int64_t piece_rows) {
+    if (T < 2 * piece_rows) {
+        int64_t r = ((T + 1) / 2 + 63) & ~63LL;
+        if (r >= T) r = ((T + 1) / 2 + 15) & ~15LL;
+        if (r > 0 && r < T && r <= piece_rows) return r;
+    }
+    return piece_rows;
+}
+
 static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     if (!m.b_pipe_cu) return nullptr;
     if (!m.pipe_cu_tried) {
         m.pipe_cu_tried = true;
-        m.pipe_cu_h = (int32_t*)rad_dev_alloc(2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        m.pipe_cu_h = (int32_t*)rad_dev_alloc(2050 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
         if (m.pipe_cu_h) {
-            m.pipe_cu_h[0] = 0;
-            m.pipe_cu_h[1] = (int32_t)m.piece_rows;
+            m.pipe_cu_h[0] = 0; m.pipe_cu_h[1] = (int32_t)m.piece_rows;
+            for (int i = 0; i < 1024; ++i) {
+                m.pipe_cu_h[2 + 2 * i] = 0;
+                m.pipe_cu_h[2 + 2 * i + 1] = i * 4;
+            }
         } else if (m.g.rank == 0) {
             fprintf(stderr, "radiance: qwen4exp: no pinned host memory for the window bounds; a "
                             "step wider than a pass cannot run\n");
@@ -2007,10 +2040,31 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     if (!m.pipe_cu_h) return nullptr;
     int32_t* d = (int32_t*)rad_buf_ptr(c, m.b_pipe_cu);
     if (!d) return nullptr;
-    if (batch->n_tok > m.piece_rows && batch->n_seq == 1) {
-        const RadStream s = rad_stream(c);
-        if (rad_memcpy_async(d, m.pipe_cu_h, 2 * sizeof(int32_t), s) != RAD_OK ||
-            rad_memcpy_async(d + 2, batch->cu_seqlens + 1, sizeof(int32_t), s) != RAD_OK)
+    const RadStream s = rad_stream(c);
+    auto pair_for = [&](int64_t v) -> const int32_t* {
+        if (v == m.piece_rows) return m.pipe_cu_h;
+        if (v > 0 && (v & 3) == 0 && (v >> 2) < 1024) return m.pipe_cu_h + 2 + 2 * (v >> 2);
+        return nullptr;
+    };
+    if (batch->n_seq == 1) {
+        const int64_t T = batch->n_tok;
+        if (T > m.piece_rows ||
+            (T >= 1024 && batch->phase == RAD_PHASE_PREFILL && batch->ckpt_cut <= 0)) {
+            const int64_t R = pipe_piece_rows(T, m.piece_rows);
+            const int32_t* rp = pair_for(R);
+            if (!rp ||
+                rad_memcpy_async(d, rp, 2 * sizeof(int32_t), s) != RAD_OK ||
+                rad_memcpy_async(d + 2, batch->cu_seqlens + 1, sizeof(int32_t), s) != RAD_OK)
+                return nullptr;
+        }
+        const Layer* ql = nullptr;
+        for (const Layer& l : m.layers)
+            if (l.full && l.qsa.on()) { ql = &l; break; }
+        const bool qsa_sh = ql && ql->qsa.will_shard_select(batch);
+        const int64_t qv = qsa_sh ? (T / m.g.world)
+                                  : (m.qsacfg.plane_rows > 0 ? m.qsacfg.plane_rows : m.piece_rows);
+        const int32_t* qp = pair_for(qv);
+        if (!qp || rad_memcpy_async(d + 3, qp, 2 * sizeof(int32_t), s) != RAD_OK)
             return nullptr;
     }
     return d;
@@ -2028,7 +2082,7 @@ static void issue_taps(RadCtx* c, const Model& m, int64_t li, int64_t T) {
 
 static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
-    const int64_t T = batch->n_tok, R = m.piece_rows;
+    const int64_t T = batch->n_tok, R = pipe_piece_rows(T, m.piece_rows);
     const int64_t K = (T + R - 1) / R;
     auto r0 = [&](int64_t p) { return p * R; };
     auto rn = [&](int64_t p) { return T - p * R < R ? T - p * R : R; };
@@ -2049,21 +2103,23 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     (long long)T, (long long)K, (long long)R);
     }
 
+    if (m.ple_layer >= 0) m.ple.ids(c, batch);
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
     m.mrows.step(c, batch, m.a_x.x, T);
     on1(true, [&] { RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE); });
     wait1();
-    if (m.ple_layer >= 0) m.ple.ids(c, batch);
     m.enter.step(c, T);
     if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
         RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
 
     /* The delta net runs a piece at a time over the bounds (ArPieces::cu) in a step of one
      * prefill sequence in two pieces. */
-    const int32_t* gcu = pcu && K == 2 && batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL &&
-                         batch->ckpt_cut <= 0
+    const int32_t* gcu = pcu && K == 2 && batch->n_seq == 1 &&
+                         batch->phase == RAD_PHASE_PREFILL && batch->ckpt_cut <= 0
                        ? pcu : nullptr;
+
+    const bool wfuse = !m.calib.on && !m.moecfg.calib && !dbg_resid_on();
 
     const int64_t n = (int64_t)m.layers.size();
     if (n > 0) {
@@ -2073,6 +2129,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     /* The pass's first full-attention layer with an indexer makes what every such layer shares of
      * its step (QsaIndexer::step, `first`). */
     bool qsa_first = true;
+    bool pre_gdn = false;
+    int64_t pre_qsa_rows = 0;
     for (int64_t li = 0; li < n; ++li) {
         const Layer& l = m.layers[(size_t)li];
         /* The mixer finishes its output a piece at a time where its last stages are per row and
@@ -2081,47 +2139,95 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         MixAr ms{c, &l};
         ArPieces pc{};
         pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = gcu;
-        if (l.full) {
-            l.qsa.step(c, l.attn.w.h, batch, pcu, l.attn.qsa_use(batch), qsa_first);
-            if (l.qsa.on()) qsa_first = false;
-            l.attn.step(c, batch, false, &pc);
-        }
-        else        l.gdn.step(c, batch, false, &pc);
         auto ar_mix = [&](int64_t p) {
             if (l.full) l.attn.issue_ar(c, r0(p), rn(p));
             else        l.gdn.issue_ar(c, r0(p), rn(p));
         };
-        /* A block that handed nothing leaves the first piece's all-reduce to be issued here. */
-        if (pc.handed == 0) on1(true, [&] { ar_mix(0); });
-        wait1();
-        int64_t issued = pc.handed > 0 ? pc.handed : 1;
-        bool behind = pc.handed == 0;     /* lane 1 already behind the whole mixer */
-        for (int64_t p = 0; p < K; ++p) {
-            if (p + 1 < K && p + 1 >= issued) {
-                on1(!behind, [&] { ar_mix(p + 1); });
-                behind = true;
-                issued = p + 2;
-            }
-            l.hc_mix.write(c, T, r0(p), rn(p));
-            l.hc_ffn.read(c, T, r0(p), rn(p));
-            l.mlp.pass(c, T, r0(p), rn(p), false);
-            /* Lane 0 waits here for the next piece's mixer all-reduce and the last piece's MoE
-             * one, both issued before this pass; lane 1 then takes this piece's behind its
-             * gather. */
+        if (pre_gdn) {
+            pre_gdn = false;
+            pc.handed = 1;
             wait1();
-            on1(true, [&] { l.mlp.issue_ar(c, r0(p), rn(p)); });
+        } else {
+            if (l.full) {
+                l.qsa.step(c, l.attn.w.h, batch, pcu ? (pcu + 3) : nullptr, l.attn.qsa_use(batch), qsa_first, pre_qsa_rows);
+                pre_qsa_rows = 0;
+                if (l.qsa.on()) qsa_first = false;
+                l.attn.step(c, batch, false, &pc);
+            } else {
+                l.gdn.step(c, batch, false, &pc);
+            }
+            if (pc.handed == 0) on1(true, [&] { ar_mix(0); });
+            wait1();
         }
-        l.mlp.route_report(c);
-        /* The writes, and the next layer's reads beside the last piece's all-reduce. PLE adds into
-         * every row of the stream before the next layer reads it, so there the reads wait. */
         const Layer* nx = li + 1 < n ? &m.layers[(size_t)li + 1] : nullptr;
         const bool ple_next = nx && li + 1 == m.ple_layer;
-        for (int64_t p = 0; p < K; ++p) {
-            if (p == K - 1) wait1();
-            l.hc_ffn.write(c, T, r0(p), rn(p));
-            /* The projection of this piece, before the next layer reads it. */
-            l.proj.step(c, batch, r0(p), rn(p));
-            if (nx && !ple_next) nx->hc_mix.read(c, T, r0(p), rn(p));
+        const bool steered = batch->control_vector && l.proj.steered();
+        {
+            int64_t issued = pc.handed > 0 ? pc.handed : 1;
+            bool behind = pc.handed == 0;     /* lane 1 already behind the whole mixer */
+            for (int64_t p = 0; p < K; ++p) {
+                if (p + 1 < K && p + 1 >= issued) {
+                    on1(!behind, [&] { ar_mix(p + 1); });
+                    behind = true;
+                    issued = p + 2;
+                }
+                if (wfuse && l.hc_ffn.wread_takes_piece(l.hc_mix, T, rn(p))) {
+                    l.hc_ffn.wread(c, T, r0(p), rn(p));
+                } else {
+                    l.hc_mix.write(c, T, r0(p), rn(p));
+                    l.hc_ffn.read(c, T, r0(p), rn(p));
+                }
+                l.mlp.pass(c, T, r0(p), rn(p), false);
+                /* Lane 0 waits here for the next piece's mixer all-reduce and the last piece's MoE
+                 * one, both issued before this pass; lane 1 then takes this piece's behind its
+                 * gather. */
+                wait1();
+                on1(true, [&] { l.mlp.issue_ar(c, r0(p), rn(p)); });
+            }
+            l.mlp.route_report(c);
+            /* The writes, and the next layer's reads beside the last piece's all-reduce. PLE adds into
+             * every row of the stream before the next layer reads it, so there the reads wait. */
+            ArPieces nx_pc{};
+            nx_pc.rows = R; nx_pc.done = mix_ar_piece; nx_pc.cu = gcu;
+            const bool nx_gdn_pipe = K == 2 && wfuse && nx && !nx->full && !ple_next && !steered &&
+                                     m.n_taps == 0 && gcu != nullptr &&
+                                     nx->gdn.takes_pieces(batch, &nx_pc) &&
+                                     nx->hc_mix.wread_takes_piece(l.hc_ffn, T, rn(0)) &&
+                                     nx->hc_mix.wread_takes_piece(l.hc_ffn, T, rn(1));
+            const bool nx_qsa_pipe = !nx_gdn_pipe && K == 2 && wfuse && nx && nx->full && !ple_next &&
+                                     !steered && m.n_taps == 0 && nx->qsa.on() && !nx->qsa.proj.w4 &&
+                                     !nx->qsa.proj.row_i8 &&
+                                     !nx->qsa.will_shard_proj(batch, nx->attn.qsa_use(batch), qsa_first) &&
+                                     nx->hc_mix.wread_takes_piece(l.hc_ffn, T, rn(0)) &&
+                                     nx->hc_mix.wread_takes_piece(l.hc_ffn, T, rn(1));
+            if (nx_gdn_pipe) {
+                nx->hc_mix.wread(c, T, r0(0), rn(0));
+                nx->gdn.step_piece(c, batch, &nx_pc, 0, false);
+                wait1();
+                on1(true, [&] { nx->gdn.issue_ar(c, r0(0), rn(0)); });
+                nx->hc_mix.wread(c, T, r0(1), rn(1));
+                nx->gdn.step_piece(c, batch, &nx_pc, 1, false);
+                pre_gdn = true;
+            } else if (nx_qsa_pipe) {
+                nx->hc_mix.wread(c, T, r0(0), rn(0));
+                nx->qsa.proj.step(c, nx->attn.w.h, nx->qsa.w.qk, T, r0(0), rn(0));
+                wait1();
+                nx->hc_mix.wread(c, T, r0(1), rn(1));
+                pre_qsa_rows = rn(0);
+            } else {
+                for (int64_t p = 0; p < K; ++p) {
+                    if (p == K - 1) wait1();
+                    if (wfuse && nx && !ple_next && !steered &&
+                        nx->hc_mix.wread_takes_piece(l.hc_ffn, T, rn(p))) {
+                        nx->hc_mix.wread(c, T, r0(p), rn(p));
+                    } else {
+                        l.hc_ffn.write(c, T, r0(p), rn(p));
+                        /* The projection of this piece, before the next layer reads it. */
+                        l.proj.step(c, batch, r0(p), rn(p));
+                        if (nx && !ple_next) nx->hc_mix.read(c, T, r0(p), rn(p));
+                    }
+                }
+            }
         }
         if (ple_next) {
             m.ple.step(c, batch);
@@ -2148,6 +2254,7 @@ struct QsaSide {
 static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok;
+    if (m.ple_layer >= 0) m.ple.ids(c, batch);
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
     m.mrows.step(c, batch, m.a_x.x, T);
@@ -2157,7 +2264,6 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
     /* The PLE's hash, ahead of every layer: its host gather waits for it, and the layers issued
      * between the two keep the device busy while the host gathers (rad_block_ple.h). */
-    if (m.ple_layer >= 0) m.ple.ids(c, batch);
     m.enter.step(c, T);
 
     if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
@@ -2208,7 +2314,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
                 l.attn.step(c, batch, true, nullptr, &so);
                 sd.flush();
             } else {
-                l.qsa.step(c, l.attn.w.h, batch, pcu, use, qsa_first);
+                l.qsa.step(c, l.attn.w.h, batch, pcu ? (pcu + 3) : nullptr, use, qsa_first);
                 l.attn.step(c, batch);
             }
             if (l.qsa.on()) qsa_first = false;
@@ -2272,18 +2378,22 @@ static void step(RadCtx* c, const RadBatch* batch) {
             RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
         /* The n-gram rows of the pass's newest tokens, for the verify step that runs them:
          * hashed ahead of the head, fetched once the whole pass is issued (PleLayer::hint_ids). */
-        if (m.ple_layer >= 0) m.ple.hint_ids(c, batch);
-        m.mtp.qsa_win_cu = pipe_bounds(c, batch, m);
+        const bool do_hints = m.ple_layer >= 0 && !m.last_trunk_prefill;
+        if (do_hints) m.ple.hint_ids(c, batch);
+        const int32_t* pcu = pipe_bounds(c, batch, m);
+        m.mtp.qsa_win_cu = pcu ? (pcu + 3) : nullptr;
         m.mtp.step(c, batch);
-        if (m.ple_layer >= 0) m.ple.hint_fetch(c, batch);
+        if (do_hints) m.ple.hint_fetch(c, batch);
         return;
     }
+
+    m.last_trunk_prefill = (batch->phase == RAD_PHASE_PREFILL || batch->n_tok > 64);
 
     const int32_t* pcu = pipe_bounds(c, batch, m);
     const bool pid_serial =
         m.cvec_has_pid &&
         (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 || batch->control_vector != 0);
-    if (pipelined(m, T) && !pid_serial) step_pipelined(c, batch, m, pcu);
+    if (pipelined(m, batch) && !pid_serial) step_pipelined(c, batch, m, pcu);
     else                                step_serial(c, batch, m, pcu);
 
     /* On a trunk step, output_hc is row-independent and nothing after it reads `a_x.x` unless a
@@ -2343,6 +2453,9 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     if (!c || !batch) return 0;
     if (batch->enc) return 1;
     Model& m = g_model[rad_slot(c)];
+    /* Graph-replayed decode trunk steps call pass_key() without step(), so track trunk phase here too. */
+    if (batch->draft_pass == 0)
+        m.last_trunk_prefill = (batch->phase == RAD_PHASE_PREFILL || batch->n_tok > 64);
     /* Which side of the indexer's exactness bound the step is on by the attention group's exact
      * host bound, by which the full-attention layers and the indexer decide whether the step
      * needs scores (AttnGatedQ::qsa_within, qsa_exact_host). The core's key holds only the
@@ -2360,7 +2473,8 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     /* A decode pass, a speculative verify or an MTP draft included, issues every launch at the
      * step's keyed context bound (RadArgs::kv_used_max_h), never the live maximum, so the core's
      * key holds its geometry. */
-    if (batch->phase == RAD_PHASE_DECODE) return 1 | sel;
+    if (batch->phase == RAD_PHASE_DECODE)
+        return 1 | sel | ((batch->draft_pass != 0 && m.last_trunk_prefill) ? 4u : 0u);
     /* Mixed batches split the query rows into decode and prefill subsets before attention, which
      * read the live maximum. The whole-batch host summary cannot key those subset geometries
      * exactly, nor a drafter's or a verify's rows inside a prefill pass. */

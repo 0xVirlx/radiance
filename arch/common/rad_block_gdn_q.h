@@ -172,6 +172,10 @@ struct GdnQ {
      * trailing add, which would read the delta before the reduction. */
     void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
               ArPieces* pieces = nullptr) const;
+    void step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t n,
+                    const int32_t* cu) const;
+    void step_piece(RadCtx* c, const RadBatch* batch, ArPieces* pieces, int64_t p,
+                    bool hand = true) const;
     /* Whether step() with `own_ar` false runs the whole block a piece at a time over `pieces`
      * (its piece path), asked by a caller that must know before it commits to a schedule. */
     bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
@@ -536,6 +540,54 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     return RAD_OK;
 }
 
+inline void GdnQ::step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t n,
+                               const int32_t* cu) const {
+    const RadKVGroupBatch* st = kv_batch(batch, kv_state);
+    const RadKVGroupBatch* cv = kv_batch(batch, kv_conv);
+    const int32_t* st_idx = st ? st->state_index : nullptr;
+    const int64_t st_w = st && st->state_index_pitch > 0 ? st->state_index_pitch : 1;
+    const int32_t* cv_idx = cv ? cv->state_index : nullptr;
+    const int64_t T = batch->n_tok;
+    const int64_t H = cfg.n_head_v;
+    const int64_t conv_dim = cfg.conv_dim();
+    const int64_t v_dim    = cfg.v_dim();
+    const int64_t in_w     = conv_dim + v_dim;
+    in.step(c, w.h, w.in.x, T, r0, n);
+    RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
+                brow_slice(w.ab, r0, n, 2 * H));
+    RAD_ISSUE_N(c, op_conv_prep, n,
+                bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
+                RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
+                bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                praw(cv_idx, RAD_I32, 1), praw(batch->positions + r0, RAD_I32, 1),
+                brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                brows(w.gdec, T), brows(w.beta, T));
+    RAD_ISSUE_N(c, op_kkt, n,
+                brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
+                praw(cu, RAD_I32, 2), brows(w.kkt, T));
+    RAD_ISSUE_N(c, op_scan, n,
+                brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                brows(w.gdec, T), brows(w.beta, T),
+                kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+                brows(w.o.x, T), kv_cache(kv_state, layer),
+                praw2(st_idx, RAD_I32, 1, st_w));
+    RAD_ISSUE_N(c, op_gnorm, n,
+                brow_slice(w.o.x, r0, n, v_dim),
+                bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
+                RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
+    q_o.step(c, T, r0, n);
+    out.step(c, w.o, w.h.x, T, r0, n);
+}
+
+inline void GdnQ::step_piece(RadCtx* c, const RadBatch* batch, ArPieces* pieces, int64_t p,
+                               bool hand) const {
+    const int64_t T  = batch->n_tok;
+    const int64_t r0 = p * pieces->rows;
+    const int64_t n  = p == 0 ? pieces->rows : T - pieces->rows;
+    step_slice(c, batch, r0, n, pieces->cu + p);
+    if (hand && p == 0) pieces->hand(r0, n);
+}
+
 inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                          ArPieces* pieces) const {
     const RadKVGroupBatch* st = kv_batch(batch, kv_state);
@@ -626,38 +678,8 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * piece passes its own context length, its first row's position: the step's would tell the
      * second piece of a prompt's first chunk that it has none. */
     if (!own_ar && takes_pieces(batch, pieces)) {
-        const int64_t in_w = conv_dim + v_dim;
-        for (int64_t p = 0; p < 2; ++p) {
-            const int64_t r0 = p * pieces->rows;
-            const int64_t n  = p == 0 ? pieces->rows : T - pieces->rows;
-            const int32_t* cu = pieces->cu + p;
-            in.step(c, w.h, w.in.x, T, r0, n);
-            RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
-                        brow_slice(w.ab, r0, n, 2 * H));
-            RAD_ISSUE_N(c, op_conv_prep, n,
-                        bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
-                        RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
-                        bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
-                        praw(cv_idx, RAD_I32, 1), praw(batch->positions + r0, RAD_I32, 1),
-                        brows(w.q, T), brows(w.k, T), brows(w.v, T),
-                        brows(w.gdec, T), brows(w.beta, T));
-            RAD_ISSUE_N(c, op_kkt, n,
-                        brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
-                        praw(cu, RAD_I32, 2), brows(w.kkt, T));
-            RAD_ISSUE_N(c, op_scan, n,
-                        brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
-                        brows(w.gdec, T), brows(w.beta, T),
-                        kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
-                        brows(w.o.x, T), kv_cache(kv_state, layer),
-                        praw2(st_idx, RAD_I32, 1, st_w));
-            RAD_ISSUE_N(c, op_gnorm, n,
-                        brow_slice(w.o.x, r0, n, v_dim),
-                        bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
-                        RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
-            q_o.step(c, T, r0, n);
-            out.step(c, w.o, w.h.x, T, r0, n);
-            if (p == 0) pieces->hand(r0, n);
-        }
+        step_piece(c, batch, pieces, 0, true);
+        step_piece(c, batch, pieces, 1, false);
         return;
     }
 

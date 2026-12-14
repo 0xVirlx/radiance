@@ -394,23 +394,30 @@ __device__ __forceinline__ void qsa_score_pf_kernel_body(
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
     int M, int nb, int nseq, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec) {
-    __shared__ uint32_t sK[64][64];
-    __shared__ uint32_t sQ[64][32];
+    __shared__ __attribute__((aligned(16))) uint32_t sK[64][64];
+    __shared__ __attribute__((aligned(16))) uint32_t sQ[32][64];
     __shared__ int32_t  sh_pg[64];
 
-    const int m0 = (int)blockIdx.y * 32;
+    const int m0 = (int)blockIdx.y * 64;
     if (m0 >= M) return;
-    const int mlim = (m0 + 32 < M) ? (m0 + 32) : M;
+    const int mlim = (m0 + 64 < M) ? (m0 + 64) : M;
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
     const int wave = (int)__builtin_amdgcn_readfirstlane(tid >> 5);
     const int wm   = wave >> 1;
     const int wn   = wave & 1;
-    const int lm   = lane >> 3;
-    const int ln   = lane & 7;
-    const int bl   = lane >> 3;   /* 0..3: 4 consecutive blocks / rows */
-    const int o    = lane & 7;    /* 0..7: 4-dword k-chunk index */
+    const int lm   = lane >> 2;
+    const int ln   = lane & 3;
+    const int a_col0 = wm * 32 + lm * 4;
+    const int b_col0 = wn * 32 + ln * 4;
+    const int b_col1 = b_col0 + 16;
+
+    const int lr0  = tid >> 2;
+    const int lr1  = lr0 + 32;
+    const int lk   = tid & 3;
+    const int col0 = lr0 ^ (lk << 3);
+    const int col1 = lr1 ^ (lk << 3);
     const float inv = rsqrtf(128.0f);
 
     for (int m = m0; m < mlim; ) {
@@ -430,106 +437,137 @@ __device__ __forceinline__ void qsa_score_pf_kernel_body(
                 sh_pg[tid] = (b0 + tid < nbs) ? tab[b0 + tid] : -1;
             __syncthreads();
 
+            const int pg0 = sh_pg[lr0];
+            const int pg1 = sh_pg[lr1];
 #pragma unroll
-            for (int iter = 0; iter < 4; ++iter) {
-                const int b  = (wave + iter * 4) * 4 + bl;
-                const int pg = sh_pg[b];
-#pragma unroll
-                for (int pass = 0; pass < 2; ++pass) {
-                    const int kp0 = (pass * 8 + o) * 4;
-                    const int col = b ^ (((kp0 >> 2) & 7) << 2);
-                    const uint4 v = (pg >= 0)
-                        ? *(const uint4*)(bk + (size_t)pg * bk_ld + kp0 * 2)
-                        : make_uint4(0u, 0u, 0u, 0u);
-                    sK[kp0 + 0][col] = qsa_bf2_to_f16x2(v.x);
-                    sK[kp0 + 1][col] = qsa_bf2_to_f16x2(v.y);
-                    sK[kp0 + 2][col] = qsa_bf2_to_f16x2(v.z);
-                    sK[kp0 + 3][col] = qsa_bf2_to_f16x2(v.w);
-                }
+            for (int kc = 0; kc < 4; ++kc) {
+                const int k_bf16 = kc * 32 + lk * 8;
+                const int kp = kc * 16 + lk * 4;
+                const uint4 v0 = (pg0 >= 0)
+                    ? *(const uint4*)(bk + (size_t)pg0 * bk_ld + k_bf16)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 v1 = (pg1 >= 0)
+                    ? *(const uint4*)(bk + (size_t)pg1 * bk_ld + k_bf16)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                sK[kp + 0][col0] = qsa_bf2_to_f16x2(v0.x);
+                sK[kp + 1][col0] = qsa_bf2_to_f16x2(v0.y);
+                sK[kp + 2][col0] = qsa_bf2_to_f16x2(v0.z);
+                sK[kp + 3][col0] = qsa_bf2_to_f16x2(v0.w);
+                sK[kp + 0][col1] = qsa_bf2_to_f16x2(v1.x);
+                sK[kp + 1][col1] = qsa_bf2_to_f16x2(v1.y);
+                sK[kp + 2][col1] = qsa_bf2_to_f16x2(v1.z);
+                sK[kp + 3][col1] = qsa_bf2_to_f16x2(v1.w);
             }
 
-            float score[4][4];
+            float score[4][8];
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
-                for (int ni = 0; ni < 4; ++ni) score[mi][ni] = 0.0f;
+                for (int ni = 0; ni < 8; ++ni) score[mi][ni] = 0.0f;
+
+            int qr0 = m0 + lr0;
+            if (qr0 < m) qr0 = m;
+            else if (qr0 >= mend) qr0 = mend - 1;
+            int qr1 = m0 + lr1;
+            if (qr1 < m) qr1 = m;
+            else if (qr1 >= mend) qr1 = mend - 1;
 
 #pragma unroll 1
             for (int h = 0; h < HEADS; ++h) {
+                float dot[4][8];
 #pragma unroll
-                for (int iter = 0; iter < 2; ++iter) {
-                    const int q_row = (wave + iter * 4) * 4 + bl;
-                    int qr = m0 + q_row;
-                    if (qr < m) qr = m;
-                    else if (qr >= mend) qr = mend - 1;
+                for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
-                    for (int pass = 0; pass < 2; ++pass) {
-                        const int kp0 = (pass * 8 + o) * 4;
-                        const int col = q_row ^ (((kp0 >> 2) & 7) << 2);
-                        const uint4 v = *(const uint4*)(q + (size_t)qr * q_ld + (size_t)h * 128 + kp0 * 2);
-                        sQ[kp0 + 0][col] = qsa_bf2_to_f16x2(v.x);
-                        sQ[kp0 + 1][col] = qsa_bf2_to_f16x2(v.y);
-                        sQ[kp0 + 2][col] = qsa_bf2_to_f16x2(v.z);
-                        sQ[kp0 + 3][col] = qsa_bf2_to_f16x2(v.w);
+                    for (int ni = 0; ni < 8; ++ni) dot[mi][ni] = 0.0f;
+
+                const unsigned short* qp0 = q + (size_t)qr0 * q_ld + (size_t)h * 128;
+                const unsigned short* qp1 = q + (size_t)qr1 * q_ld + (size_t)h * 128;
+#pragma unroll 1
+                for (int half_k = 0; half_k < 2; ++half_k) {
+#pragma unroll
+                    for (int kc = 0; kc < 2; ++kc) {
+                        const int k_bf16 = half_k * 64 + kc * 32 + lk * 8;
+                        const int kp = kc * 16 + lk * 4;
+                        const uint4 v0 = *(const uint4*)(qp0 + k_bf16);
+                        const uint4 v1 = *(const uint4*)(qp1 + k_bf16);
+                        sQ[kp + 0][col0] = qsa_bf2_to_f16x2(v0.x);
+                        sQ[kp + 1][col0] = qsa_bf2_to_f16x2(v0.y);
+                        sQ[kp + 2][col0] = qsa_bf2_to_f16x2(v0.z);
+                        sQ[kp + 3][col0] = qsa_bf2_to_f16x2(v0.w);
+                        sQ[kp + 0][col1] = qsa_bf2_to_f16x2(v1.x);
+                        sQ[kp + 1][col1] = qsa_bf2_to_f16x2(v1.y);
+                        sQ[kp + 2][col1] = qsa_bf2_to_f16x2(v1.z);
+                        sQ[kp + 3][col1] = qsa_bf2_to_f16x2(v1.w);
                     }
-                }
-                __syncthreads();
+                    __syncthreads();
 
-                float dot[4][4];
+#pragma unroll 1
+                    for (int kc = 0; kc < 2; ++kc) {
+#pragma unroll 1
+                        for (int kg = 0; kg < 4; ++kg) {
+                            const int sw = kg << 3;
+                            const uint32_t* pa  = &sQ[kc * 16 + kg * 4][a_col0 ^ sw];
+                            const uint32_t* pb0 = &sK[(half_k * 2 + kc) * 16 + kg * 4][b_col0 ^ sw];
+                            const uint32_t* pb1 = &sK[(half_k * 2 + kc) * 16 + kg * 4][b_col1 ^ sw];
+#pragma unroll
+                            for (int kh = 0; kh < 4; ++kh) {
+                                const uint4 av_c  = *(const uint4*)(pa  + kh * 64);
+                                const uint4 bv0_c = *(const uint4*)(pb0 + kh * 64);
+                                const uint4 bv1_c = *(const uint4*)(pb1 + kh * 64);
+                                const qsa_h2 qa[4] = {
+                                    __builtin_bit_cast(qsa_h2, av_c.x), __builtin_bit_cast(qsa_h2, av_c.y),
+                                    __builtin_bit_cast(qsa_h2, av_c.z), __builtin_bit_cast(qsa_h2, av_c.w)
+                                };
+                                const qsa_h2 kb[8] = {
+                                    __builtin_bit_cast(qsa_h2, bv0_c.x), __builtin_bit_cast(qsa_h2, bv0_c.y),
+                                    __builtin_bit_cast(qsa_h2, bv0_c.z), __builtin_bit_cast(qsa_h2, bv0_c.w),
+                                    __builtin_bit_cast(qsa_h2, bv1_c.x), __builtin_bit_cast(qsa_h2, bv1_c.y),
+                                    __builtin_bit_cast(qsa_h2, bv1_c.z), __builtin_bit_cast(qsa_h2, bv1_c.w)
+                                };
+#pragma unroll
+                                for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+                                    for (int ni = 0; ni < 8; ++ni)
+                                        dot[mi][ni] = __builtin_amdgcn_fdot2(qa[mi], kb[ni], dot[mi][ni], false);
+                            }
+                        }
+                    }
+                    lds_barrier();
+                }
+
 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
-                    for (int ni = 0; ni < 4; ++ni) dot[mi][ni] = 0.0f;
-
-                const int q_base = wm * 16 + lm * 4;
-                const int b_base = wn * 32 + ln * 4;
-#pragma unroll 2
-                for (int kp = 0; kp < 64; ++kp) {
-                    const int sw = ((kp >> 2) & 7) << 2;
-                    const uint4 q4 = *(const uint4*)&sQ[kp][q_base ^ sw];
-                    const uint4 k4 = *(const uint4*)&sK[kp][b_base ^ sw];
-                    const qsa_h2 qa[4] = {
-                        __builtin_bit_cast(qsa_h2, q4.x), __builtin_bit_cast(qsa_h2, q4.y),
-                        __builtin_bit_cast(qsa_h2, q4.z), __builtin_bit_cast(qsa_h2, q4.w)
-                    };
-                    const qsa_h2 kb[4] = {
-                        __builtin_bit_cast(qsa_h2, k4.x), __builtin_bit_cast(qsa_h2, k4.y),
-                        __builtin_bit_cast(qsa_h2, k4.z), __builtin_bit_cast(qsa_h2, k4.w)
-                    };
-#pragma unroll
-                    for (int mi = 0; mi < 4; ++mi)
-#pragma unroll
-                        for (int ni = 0; ni < 4; ++ni)
-                            dot[mi][ni] = __builtin_amdgcn_fdot2(qa[mi], kb[ni], dot[mi][ni], false);
-                }
-
-#pragma unroll
-                for (int mi = 0; mi < 4; ++mi)
-#pragma unroll
-                    for (int ni = 0; ni < 4; ++ni)
+                    for (int ni = 0; ni < 8; ++ni)
                         score[mi][ni] += fmaxf(dot[mi][ni], 0.0f);
-                lds_barrier();
             }
 
-            const int b_col = wn * 32 + ln * 4;
-            const bool full4 = (vec != 0) && (b0 + b_col + 3 < nbs);
+            const bool full4_0 = (vec != 0) && (b0 + b_col0 + 3 < nbs);
+            const bool full4_1 = (vec != 0) && (b0 + b_col1 + 3 < nbs);
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi) {
-                const int row = m0 + wm * 16 + lm * 4 + mi;
+                const int row = m0 + a_col0 + mi;
                 if (row < m || row >= mend) continue;
-                float* __restrict__ op = out + (size_t)row * out_ld + b0 + b_col;
-                float ov[4];
+                float* __restrict__ op = out + (size_t)row * out_ld + b0;
+                float ov0[4], ov1[4];
 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
-                    const int pg = sh_pg[b_col + ni];
-                    ov[ni] = (pg < 0) ? -INFINITY : score[mi][ni] * inv;
+                    ov0[ni] = (sh_pg[b_col0 + ni] < 0) ? -INFINITY : score[mi][ni] * inv;
+                    ov1[ni] = (sh_pg[b_col1 + ni] < 0) ? -INFINITY : score[mi][ni + 4] * inv;
                 }
-                if (full4) {
-                    *(float4*)op = make_float4(ov[0], ov[1], ov[2], ov[3]);
+                if (full4_0) {
+                    *(float4*)(op + b_col0) = make_float4(ov0[0], ov0[1], ov0[2], ov0[3]);
                 } else {
 #pragma unroll
                     for (int ni = 0; ni < 4; ++ni)
-                        if (b0 + b_col + ni < nbs) op[ni] = ov[ni];
+                        if (b0 + b_col0 + ni < nbs) op[b_col0 + ni] = ov0[ni];
+                }
+                if (full4_1) {
+                    *(float4*)(op + b_col1) = make_float4(ov1[0], ov1[1], ov1[2], ov1[3]);
+                } else {
+#pragma unroll
+                    for (int ni = 0; ni < 4; ++ni)
+                        if (b0 + b_col1 + ni < nbs) op[b_col1 + ni] = ov1[ni];
                 }
             }
             lds_barrier();
@@ -541,7 +579,7 @@ __device__ __forceinline__ void qsa_score_pf_kernel_body(
 
 template <int HEADS, class CH = R2dUnchained>
 __global__ __launch_bounds__(128)
-__attribute__((amdgpu_waves_per_eu(4, 5)))
+__attribute__((amdgpu_waves_per_eu(4, 8)))
 void qsa_score_pf_kernel(
     const unsigned short* __restrict__ q, const unsigned short* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
@@ -586,9 +624,9 @@ static int r2d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, l
     const bool mx = g_qsa_form == 2 ? mx_fits : (g_qsa_form == 1 ? false : (mx_fits && M >= 16));
     if (mx) {
         const int vec = (out_ld % 4 == 0) && ((out & 15) == 0);
-        if (M >= 16 && (q_ld & 1) == 0 && (bk_ld & 1) == 0 &&
-            (q & 3) == 0 && (bk & 3) == 0) {
-            const long long qt = (M + 31) / 32;
+        if (M >= 16 && (q_ld & 7) == 0 && (bk_ld & 7) == 0 &&
+            (q & 15) == 0 && (bk & 15) == 0) {
+            const long long qt = (M + 63) / 64;
             const long long btiles = (nb + 63) / 64;
             const long long max_gx = std::max(128LL, 4096LL / std::max(qt, 1LL));
             const unsigned gx = (unsigned)std::min(btiles, max_gx);

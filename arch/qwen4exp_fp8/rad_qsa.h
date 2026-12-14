@@ -99,6 +99,8 @@ struct QsaIndexer {
         rad_buf sel   = 0;   /* [max_tok, topk + 1]   i32 */
         rad_buf nsel  = 0;   /* [max_tok]             i32 */
         rad_buf sequ  = 0;   /* [max_tok]             i32 */
+        rad_buf sel_part = 0, nsel_part = 0, sequ_part = 0;
+        rad_buf k_part = 0, k_all = 0;
         /* The model's cos/sin plane, [rope_table_rows, rot], or 0 if it builds none. Filled once a
          * step by `rope_table` for the attention block; the indexer rotates at the same `rot`,
          * `theta` and `scale`. Without it the unfused per-head norms run. */
@@ -117,6 +119,8 @@ struct QsaIndexer {
      * bound, since the cos/sin table is filled only for steps at or under it. */
     int64_t     qprep_rows = 0;
     rad_op      op_work = 0, op_bkey = 0, op_tail = 0, op_wpt = 0, op_score = 0, op_select = 0;
+    rad_op      op_select_part = 0, op_gather_sel = 0, op_gather_nsel = 0, op_gather_sequ = 0;
+    rad_op      op_pack_k = 0, op_gather_k = 0;
 
     bool on() const { return op_rope != 0; }
 
@@ -135,14 +139,39 @@ struct QsaIndexer {
      * buffers are the model's, live across its layers, and nothing else writes them). The default
      * makes it at every layer. */
     void step(RadCtx* c, const ActQ& in, const RadBatch* batch,
-              const int32_t* win_cu = nullptr, int use = kQsaSelect, bool first = true) const;
+              const int32_t* win_cu = nullptr, int use = kQsaSelect, bool first = true,
+              int64_t proj_done_rows = 0) const;
     /* Stores the pass's block keys and tail exactly as step() does, with no query, score or
      * selection (see AttnGatedQ::store_kv). */
     void store(RadCtx* c, const ActQ& in, const RadBatch* batch) const;
     /* `part` 0 issues all of it; 1, 2 and 3 its three stages apart and in that order (the work
      * list, the block keys, the tail store), for a caller that issues them behind another block's
      * launches (deferrable, below). */
-    bool store_keys(RadCtx* c, const RadBatch* batch, int part = 0) const;
+    bool store_keys(RadCtx* c, const RadBatch* batch, int part = 0, rad_buf k_src = 0) const;
+    bool will_shard_select(const RadBatch* batch) const {
+        if (!on() || !op_select_part || !op_gather_sel || !op_gather_nsel || !op_gather_sequ)
+            return false;
+        const int64_t T = batch->n_tok;
+        const int64_t PR = c.plane_rows > 0 ? c.plane_rows : T;
+        const int64_t reach = (int64_t)batch->max_ctx_len + T + batch->n_spec + c.ratio;
+        int64_t live = reach / c.ratio + 1;
+        if (live > c.max_blocks) live = c.max_blocks;
+        return batch->n_seq == 1 && g.world > 1 && T >= 256 && (T % (4 * g.world)) == 0 &&
+               (T / g.world) <= PR && live > 2048 &&
+               batch->phase == RAD_PHASE_PREFILL && batch->ckpt_cut <= 0;
+    }
+    bool will_shard_proj(const RadBatch* batch, int use, bool first) const {
+        if (!on() || !op_pack_k || !op_gather_k || proj.w4 || proj.row_i8) return false;
+        const int64_t T = batch->n_tok;
+        if (batch->n_seq != 1 || g.world <= 1 || T < 256 || (T % g.world) != 0) return false;
+        if (batch->phase != RAD_PHASE_PREFILL || batch->ckpt_cut > 0 || rope_mixed(batch))
+            return false;
+        if (use == kQsaOnce) use = first ? kQsaSelect : kQsaUnread;
+        if (use != kQsaUnread) use = kQsaSelect;
+        if (qsa_eager()) use = kQsaSelect;
+        if (use == kQsaUnread) return true;
+        return will_shard_select(batch);
+    }
     /* Whether this step's keys and tail may be issued behind the attention block's launches
      * instead of in front of them (SideOps, rad_arch.h): nothing reads a selection of this
      * layer's (`use` as step() resolves it), so the attention reads nothing the three ops write.
@@ -323,6 +352,55 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                  RAD_INT("ratio", c.ratio), RAD_INT("seqs", g.max_seqs)),
                       RAD_NOWEIGHTS),
                   {w.score, w.nc}, {w.sel, w.nsel, w.sequ});
+    if (g.world > 1 && w.sel_part && w.nsel_part && w.sequ_part &&
+        rad_op_declared(b, "all_gather")) {
+        const int64_t qpart = (g.max_tok + g.world - 1) / g.world;
+        op_select_part = rw(b, RAD_OP(b, "qsa_select",
+                               RAD_PARAMS(RAD_RANGE("M", 1, qpart),
+                                          RAD_INT("blocks", c.max_blocks), RAD_INT("topk", c.topk),
+                                          RAD_INT("ratio", c.ratio), RAD_INT("seqs", g.max_seqs)),
+                               RAD_NOWEIGHTS),
+                            {w.score, w.nc}, {w.sel_part, w.nsel_part, w.sequ_part});
+        op_gather_sel  = rw(b, RAD_OP(b, "all_gather",
+                               RAD_PARAMS(RAD_INT("world_size", g.world),
+                                          RAD_RANGE("numel", 4 * (c.topk + 1), qpart * (c.topk + 1)),
+                                          RAD_STR("dtype", "f32")),
+                               RAD_NOWEIGHTS),
+                            {w.sel_part}, {w.sel});
+        op_gather_nsel = rw(b, RAD_OP(b, "all_gather",
+                               RAD_PARAMS(RAD_INT("world_size", g.world),
+                                          RAD_RANGE("numel", 4, qpart),
+                                          RAD_STR("dtype", "f32")),
+                               RAD_NOWEIGHTS),
+                            {w.nsel_part}, {w.nsel});
+        op_gather_sequ = rw(b, RAD_OP(b, "all_gather",
+                               RAD_PARAMS(RAD_INT("world_size", g.world),
+                                          RAD_RANGE("numel", 4, qpart),
+                                          RAD_STR("dtype", "f32")),
+                               RAD_NOWEIGHTS),
+                            {w.sequ_part}, {w.sequ});
+        if (!op_select_part || !op_gather_sel || !op_gather_nsel || !op_gather_sequ)
+            return RAD_E_INVAL;
+    }
+    if (g.world > 1 && w.k_part && w.k_all && rad_op_declared(b, "all_gather") &&
+        rad_op_declared(b, "cast")) {
+        const int64_t qpart = (g.max_tok + g.world - 1) / g.world;
+        op_pack_k = rw(b, RAD_OP(b, "cast",
+                          RAD_PARAMS(RAD_RANGE("M", 1, qpart), RAD_INT("n", c.head_dim),
+                                     RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
+                          RAD_NOWEIGHTS),
+                       {w.qk}, {w.k_part});
+        op_gather_k = rw(b, RAD_OP(b, "all_gather",
+                            RAD_PARAMS(RAD_INT("world_size", g.world),
+                                       RAD_RANGE("numel", c.head_dim, qpart * c.head_dim),
+                                       RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS),
+                         {w.k_part}, {w.k_all});
+        if (!op_pack_k || !op_gather_k) return RAD_E_INVAL;
+        RAD_ARCH_TRY(rad_op_reads(b, op_work, &w.k_all, 1));
+        RAD_ARCH_TRY(rad_op_reads(b, op_tail, &w.k_all, 1));
+        if (op_wpt) RAD_ARCH_TRY(rad_op_reads(b, op_wpt, &w.k_all, 1));
+    }
 
     /* When the attention group streams, the attention block resolves `sel` to ring slots after its
      * layer's store (AttnGatedQ::step); prefill runs on the stage and never resolves. */
@@ -332,10 +410,12 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 /* Stores the block keys of the blocks the pass completes and the tail of raw keys after them,
  * from the projection's raw-key head. False when the step has no batch for the indexer's
  * groups. */
-inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) const {
+inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part,
+                                   rad_buf k_src) const {
     const int64_t T = batch->n_tok, S = batch->n_seq;
     const int64_t nw = (c.heads + 1) * c.head_dim;
     const int64_t koff = c.heads * c.head_dim;   /* the raw-key head, after the query heads */
+    const RadOperand k_in = k_src ? brows(k_src, T) : bcol_at(w.qk, 0, nw, koff, c.head_dim, T);
     const RadKVGroupBatch* bkb = kv_batch(batch, kv_bk);
     const RadKVGroupBatch* tlb = kv_batch(batch, c.kv_tail);
     if (!bkb || !tlb) return false;
@@ -360,7 +440,7 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
         if (part == 1) return true;
         if (part == 0 || part == 2)
             RAD_ISSUE_N(c_, op_wpt, T,
-                        bcol_at(w.qk, 0, nw, koff, c.head_dim, T),
+                        k_in,
                         praw(batch->positions, RAD_I32, T),
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
                         kv_cache(c.kv_tail, layer),
@@ -378,7 +458,7 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
         const int64_t max_q = batch->max_q_len > 0 ? batch->max_q_len : T;
         if (max_q > c.ring - c.ratio + 1)
             RAD_ISSUE_N(c_, op_tail, T,
-                        bcol_at(w.qk, 0, nw, koff, c.head_dim, T),
+                        k_in,
                         praw(batch->positions, RAD_I32, T),
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
                         kv_cache(c.kv_tail, layer),
@@ -388,7 +468,7 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
 
     if (part <= 1)
         RAD_ISSUE_N(c_, op_work, T,
-                    bcol_at(w.qk, 0, nw, koff, c.head_dim, T),
+                    k_in,
                     praw(batch->positions, RAD_I32, T),
                     praw(batch->cu_seqlens, RAD_I32, S + 1),
                     kv_cache(c.kv_tail, layer),
@@ -411,7 +491,7 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
         const int64_t ck = batch->ckpt_cut;
         for (int64_t p = 0; p < 2; ++p) {
             RAD_ISSUE_N(c_, op_tail, p == 0 ? ck : T - ck,
-                        bcol_at(w.qk, 0, nw, koff, c.head_dim, T),
+                        k_in,
                         praw(batch->positions, RAD_I32, T),
                         praw(batch->ckpt_cu + p, RAD_I32, 2),
                         kv_cache(c.kv_tail, layer),
@@ -420,7 +500,7 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
         }
     } else
         RAD_ISSUE_N(c_, op_tail, T,
-                    bcol_at(w.qk, 0, nw, koff, c.head_dim, T),
+                    k_in,
                     praw(batch->positions, RAD_I32, T),
                     praw(batch->cu_seqlens, RAD_I32, S + 1),
                     kv_cache(c.kv_tail, layer),
@@ -435,54 +515,75 @@ inline void QsaIndexer::store(RadCtx* c_, const ActQ& in, const RadBatch* batch)
 }
 
 inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
-                             const int32_t* win_cu, int use, bool first) const {
+                             const int32_t* win_cu, int use, bool first,
+                             int64_t proj_done_rows) const {
     if (!on()) return;
     const int64_t T = batch->n_tok, S = batch->n_seq;
     const int64_t qw = c.heads * c.head_dim;
     const int64_t nw = (c.heads + 1) * c.head_dim;
 
-    /* What the attention reads this step (QsaUse); anything asked of a step that cannot give it is
-     * the full issue, which every reader accepts.
-     *
-     * kQsaOnce: the attention reads a selection on a step entirely at or below the exactness
-     * bound. A row there has at most `topk` complete blocks, so qsa_select takes every one whose
-     * key is not 0 -- every block with a page and a score that is a number, whatever the number --
-     * and what it writes (the pages in block order, the partial page, their count, seqused) is a
-     * function of the positions and the block table: the same bytes from every layer's scores. So
-     * the pass's first full-attention layer issues the selection in full, and
-     * every later layer reads that one and issues none of its own: no query, no score. */
     if (use == kQsaOnce) use = first ? kQsaSelect : kQsaUnread;
     if (use != kQsaUnread) use = kQsaSelect;
-    /* RADIANCE_DEBUG_QSA_EAGER: every layer issues its own query, score and select. */
     if (qsa_eager()) use = kQsaSelect;
 
+    const int64_t PR = c.plane_rows > 0 ? c.plane_rows : T;
+    const int64_t reach = (int64_t)batch->max_ctx_len + batch->n_tok + batch->n_spec + c.ratio;
+    int64_t live = reach / c.ratio + 1;
+    if (live > c.max_blocks) live = c.max_blocks;
+    if (live < 1) live = 1;
+
+    const bool qsa_shard = win_cu != nullptr && will_shard_select(batch);
+    const bool qsa_proj_shard = proj_done_rows <= 0 && will_shard_proj(batch, use, first) &&
+                                (use == kQsaUnread || qsa_shard);
+
     /* The projection always: its raw-key head is the block keys' and the tail's. */
-    proj.step(c_, in, w.qk, T);
-    /* The query heads are read by the score alone. */
-    if (use == kQsaSelect) {
-    /* One fused launch or `heads` + 1 unfused. The fused form takes the whole projection at its
-     * row pitch and writes the query heads contiguous and rotated. `n_head` 0 is the k-only form:
-     * no q_gate, q_w or q_out, and `gate_out` absent. `T <= qprep_rows` is a correctness bound
-     * (see declare()). */
-    if (op_qprep && T <= qprep_rows && !rope_mixed(batch)) {
-        RAD_ISSUE_N(c_, op_qprep, T,
-                    RAD_NONE, brows(w.qk, T), RAD_B(w.cos_sin), rope_pos1(batch, T),
-                    RAD_NONE, RAD_W(w_qn),
-                    RAD_NONE, brows(w.q, T), RAD_NONE);
+    if (qsa_proj_shard) {
+        const int64_t sr = T / g.world;
+        const int64_t w0 = (int64_t)g.rank * sr;
+        const int64_t koff = c.heads * c.head_dim;
+        proj.step(c_, in, w.qk, T, w0, sr);
+        RAD_ISSUE_N(c_, op_pack_k, sr, bcol_at(w.qk, w0, nw, koff, c.head_dim, sr), brows(w.k_part, sr));
+        RAD_ISSUE_N(c_, op_gather_k, sr * c.head_dim, brows(w.k_part, sr), brows(w.k_all, T));
+        if (use == kQsaSelect) {
+            for (int64_t h = 0; h < c.heads; ++h)
+                RAD_ISSUE_N(c_, op_norm, sr,
+                            bcol_at(w.qk, w0, nw, h * c.head_dim, c.head_dim, sr), RAD_W(w_qn),
+                            bcol_at(w.q,  w0, qw, h * c.head_dim, c.head_dim, sr));
+            const int32_t* pos1 = batch->rope_pos ? batch->rope_pos : batch->positions;
+            RAD_ISSUE_N(c_, op_rope, sr, brow_slice(w.q, w0, sr, qw),
+                        praw(pos1 + w0, RAD_I32, sr));
+        }
     } else {
-        for (int64_t h = 0; h < c.heads; ++h)
-            RAD_ISSUE_N(c_, op_norm, T,
-                        bcol_at(w.qk, 0, nw, h * c.head_dim, c.head_dim, T), RAD_W(w_qn),
-                        bcol_at(w.q,  0, qw, h * c.head_dim, c.head_dim, T));
-        RAD_ISSUE_N(c_, op_rope, T, brows(w.q, T), rope_posmc(g, batch, T));
-    }
+        if (proj_done_rows > 0 && proj_done_rows < T)
+            proj.step(c_, in, w.qk, T, proj_done_rows, T - proj_done_rows);
+        else if (proj_done_rows <= 0)
+            proj.step(c_, in, w.qk, T);
+        /* The query heads are read by the score alone. */
+        if (use == kQsaSelect) {
+        /* One fused launch or `heads` + 1 unfused. The fused form takes the whole projection at its
+         * row pitch and writes the query heads contiguous and rotated. `n_head` 0 is the k-only form:
+         * no q_gate, q_w or q_out, and `gate_out` absent. `T <= qprep_rows` is a correctness bound
+         * (see declare()). */
+        if (op_qprep && T <= qprep_rows && !rope_mixed(batch)) {
+            RAD_ISSUE_N(c_, op_qprep, T,
+                        RAD_NONE, brows(w.qk, T), RAD_B(w.cos_sin), rope_pos1(batch, T),
+                        RAD_NONE, RAD_W(w_qn),
+                        RAD_NONE, brows(w.q, T), RAD_NONE);
+        } else {
+            for (int64_t h = 0; h < c.heads; ++h)
+                RAD_ISSUE_N(c_, op_norm, T,
+                            bcol_at(w.qk, 0, nw, h * c.head_dim, c.head_dim, T), RAD_W(w_qn),
+                            bcol_at(w.q,  0, qw, h * c.head_dim, c.head_dim, T));
+            RAD_ISSUE_N(c_, op_rope, T, brows(w.q, T), rope_posmc(g, batch, T));
+        }
+        }
     }
 
     /* The keys first: the selection below reads the blocks they complete. The stateful half runs
      * whatever the attention reads: later steps score the block keys and build on the tail. */
     const RadKVGroupBatch* bkb = kv_batch(batch, kv_bk);
     const RadKVGroupBatch* atb = kv_batch(batch, c.kv_attn);
-    if (!atb || !store_keys(c_, batch)) return;
+    if (!atb || !store_keys(c_, batch, 0, qsa_proj_shard ? w.k_all : (rad_buf)0)) return;
 
     /* Score and select per query: both ops take `cu`, the block table stays per sequence, and `m`
      * is a query row, so each query of a prefill chunk selects from the shared history, as the
@@ -502,10 +603,6 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
      * (position + 1) / ratio complete blocks; positions are bounded by the host context bound plus
      * the step's tokens plus the draft window; the +1 keeps `n < nb` so the partial page `bt[n]`
      * is readable. */
-    const int64_t reach = (int64_t)batch->max_ctx_len + batch->n_tok + batch->n_spec + c.ratio;
-    int64_t live = reach / c.ratio + 1;
-    if (live > c.max_blocks) live = c.max_blocks;
-    if (live < 1) live = 1;
 
     /* A step wider than the score plane is one sequence (Config::plane_rows), scored and selected
      * in windows of the plane's rows from the front, the last one ending at the step's end and
@@ -514,7 +611,25 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
      * block table and complete-block count are the step's, so each row is scored and selected as
      * in one pass over the step, and a row two windows share is written twice with the same
      * bytes. */
-    const int64_t PR = c.plane_rows > 0 ? c.plane_rows : T;
+    if (qsa_shard) {
+        const int64_t sr = T / g.world;
+        const int64_t w0 = (int64_t)g.rank * sr;
+        RAD_ISSUE_N(c_, op_score, sr,
+                    brow_slice(w.q, w0, sr, qw), kv_cache(kv_bk, layer),
+                    praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
+                    praw(win_cu, RAD_I32, 2), brows(w.nc, S),
+                    bcol_at(w.score, 0, c.max_blocks, 0, live, sr));
+        RAD_ISSUE_N(c_, op_select_part, sr,
+                    bcol_at(w.score, 0, c.max_blocks, 0, live, sr),
+                    praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),
+                    brows(w.nc, S), praw(batch->positions + w0, RAD_I32, sr),
+                    praw(win_cu, RAD_I32, 2),
+                    brows(w.sel_part, sr), brows(w.nsel_part, sr), brows(w.sequ_part, sr));
+        RAD_ISSUE_N(c_, op_gather_sel,  sr * (c.topk + 1), brows(w.sel_part, sr),  brows(w.sel, T));
+        RAD_ISSUE_N(c_, op_gather_nsel, sr,                brows(w.nsel_part, sr), brows(w.nsel, T));
+        RAD_ISSUE_N(c_, op_gather_sequ, sr,                brows(w.sequ_part, sr), brows(w.sequ, T));
+        return;
+    }
     if (T > PR) {
         if (S != 1 || !win_cu) {
             rad_step_fail(c_, "qsa: a step wider than the score plane must be one sequence with "
