@@ -163,7 +163,6 @@ def evaluate_pr(
             OUTSIDE_ACK_CHECKED_RE.search(raw_impact)
             or LEGACY_COMBINED_CHECKED_RE.search(raw_impact)
         )
-        impact_text = OUTSIDE_ACK_LINE_RE.sub("", CONFINED_LINE_RE.sub("", raw_impact)).strip()
         sample = ", ".join(f"`{f}`" for f in outside_files[:5])
         extra = f" (+{len(outside_files) - 5} more)" if len(outside_files) > 5 else ""
         if not acked:
@@ -172,17 +171,8 @@ def evaluate_pr(
                     "upstream_diff_impact",
                     False,
                     f"PR modifies {len(outside_files)} file(s) outside libgfx1030/ ({sample}{extra}). "
-                    "Check the outside-libgfx1030/ upstream acknowledgment checkbox under `## Upstream / Fork Diff Impact` "
-                    "confirming general changes should be opened by you at https://codeberg.org/StillDeadcode/radiance (not by opengfx1030).",
-                )
-            )
-        elif is_placeholder(impact_text):
-            results.append(
-                CheckResult(
-                    "upstream_diff_impact",
-                    False,
-                    f"PR modifies {len(outside_files)} file(s) outside libgfx1030/ ({sample}{extra}); "
-                    "link the upstream `StillDeadcode/radiance` PR or explain why this is needed in the fork under `## Upstream / Fork Diff Impact`.",
+                    "Check the outside-libgfx1030/ acknowledgment box under `## Upstream / Fork Diff Impact` "
+                    "confirming you are aware and will open an upstream PR at https://codeberg.org/StillDeadcode/radiance (not opengfx1030).",
                 )
             )
         else:
@@ -190,7 +180,7 @@ def evaluate_pr(
                 CheckResult(
                     "upstream_diff_impact",
                     True,
-                    f"Explained for {len(outside_files)} non-libgfx1030 file(s)",
+                    f"Acknowledged for {len(outside_files)} non-libgfx1030 file(s)",
                 )
             )
 
@@ -262,7 +252,7 @@ def main() -> int:
         print(f"[{tag}] {r.name}: {r.details}")
         if not r.passed:
             print(f"::error::{r.name}: {r.details}")
-        elif r.name == "upstream_diff_impact" and r.details.startswith("Explained for "):
+        elif r.name == "upstream_diff_impact" and r.details.startswith("Acknowledged for "):
             print(
                 "::notice::PR modifies files outside libgfx1030/; prefer opening general fixes/features upstream at https://codeberg.org/StillDeadcode/radiance."
             )

@@ -127,12 +127,14 @@ class CheckPrPolicyTests(unittest.TestCase):
         )
         self.assertTrue(all(r.passed for r in res.values()), res)
 
-    def test_core_diff_requires_upstream_impact_explanation(self) -> None:
+    def test_core_diff_requires_upstream_impact_acknowledgment(self) -> None:
+        # Unchecked legacy combined box fails when outside files change.
+        unchecked_legacy = VALID_CI_BODY.replace("- [x] Changes are confined", "- [ ] Changes are confined")
         res_fail = results_map(
             check_pr_policy.evaluate_pr(
                 base="gfx1030",
                 title="core: expose config flag",
-                body=VALID_CI_BODY,
+                body=unchecked_legacy,
                 labels=set(),
                 changed_files=["core/config.cpp"],
             )
@@ -140,15 +142,12 @@ class CheckPrPolicyTests(unittest.TestCase):
         self.assertFalse(res_fail["upstream_diff_impact"].passed)
         self.assertIn("StillDeadcode/radiance", res_fail["upstream_diff_impact"].details)
 
-        explained_body = VALID_CI_BODY.replace(
-            "explained below:",
-            "explained below (with an upstream `StillDeadcode/radiance` PR/issue link or reason it must land in this fork):\n  Minimal 2-line addition in `core/config.cpp` to wire the gfx1030 option.",
-        )
+        # Checked legacy combined box passes even with no extra text.
         res_pass = results_map(
             check_pr_policy.evaluate_pr(
                 base="gfx1030",
                 title="core: expose config flag",
-                body=explained_body,
+                body=VALID_CI_BODY,
                 labels=set(),
                 changed_files=["core/config.cpp"],
             )
@@ -204,26 +203,11 @@ class CheckPrPolicyTests(unittest.TestCase):
         )
         self.assertTrue(all(r.passed for r in res_ok.values()), res_ok)
 
-        res_core_fail = results_map(
-            check_pr_policy.evaluate_pr(
-                base="gfx1030",
-                title="core: expose config flag",
-                body=nested_body,
-                labels=set(),
-                changed_files=["core/config.cpp"],
-            )
-        )
-        self.assertFalse(res_core_fail["upstream_diff_impact"].passed)
-
-        explained_nested = nested_body.replace(
-            "explained below:",
-            "explained below:\n  Minimal 2-line addition in `core/config.cpp`.",
-        )
         res_core_pass = results_map(
             check_pr_policy.evaluate_pr(
                 base="gfx1030",
                 title="core: expose config flag",
-                body=explained_nested,
+                body=nested_body,
                 labels=set(),
                 changed_files=["core/config.cpp"],
             )
@@ -234,7 +218,7 @@ class CheckPrPolicyTests(unittest.TestCase):
         two_box_template = VALID_CI_BODY.replace(
             "- [x] Changes are confined to `libgfx1030/` (or docs/CI), **or** changes outside `libgfx1030/` are explained below:",
             "- - [x] Changes are confined to `libgfx1030/` (or docs/CI).\n"
-            "- - [ ] Changes touch files outside `libgfx1030/` — I understand general changes should be opened by me as an upstream PR at `StillDeadcode/radiance` (not by `opengfx1030`), and I linked the upstream PR or explained why this is needed in the fork below:",
+            "- - [ ] Changes touch files outside `libgfx1030/` — I am aware this is outside `libgfx1030/` and that general changes should be opened by me as an upstream PR at `StillDeadcode/radiance` (not by `opengfx1030`).",
         )
 
         # Confined files pass with confined box checked.
@@ -249,16 +233,12 @@ class CheckPrPolicyTests(unittest.TestCase):
         )
         self.assertTrue(res_confined["upstream_diff_impact"].passed)
 
-        # Outside files fail if only confined box is checked (even with text).
-        with_text_only = two_box_template.replace(
-            "fork below:",
-            "fork below:\n  Some explanation.",
-        )
+        # Outside files fail if only confined box is checked.
         res_wrong_box = results_map(
             check_pr_policy.evaluate_pr(
                 base="gfx1030",
                 title="core: expose config flag",
-                body=with_text_only,
+                body=two_box_template,
                 labels=set(),
                 changed_files=["core/config.cpp"],
             )
@@ -266,20 +246,16 @@ class CheckPrPolicyTests(unittest.TestCase):
         self.assertFalse(res_wrong_box["upstream_diff_impact"].passed)
         self.assertIn("StillDeadcode/radiance", res_wrong_box["upstream_diff_impact"].details)
 
-        # Outside files pass only when outside-ack box is checked AND explanation/link is provided.
-        acked_with_text = (
+        # Outside files pass when outside-ack box is checked (no extra text required).
+        acked_only = (
             two_box_template.replace("- - [x] Changes are confined", "- - [ ] Changes are confined")
             .replace("- - [ ] Changes touch files outside", "- - [x] Changes touch files outside")
-            .replace(
-                "fork below:",
-                "fork below:\n  Opened upstream at https://codeberg.org/StillDeadcode/radiance/pulls/1.",
-            )
         )
         res_acked = results_map(
             check_pr_policy.evaluate_pr(
                 base="gfx1030",
                 title="core: expose config flag",
-                body=acked_with_text,
+                body=acked_only,
                 labels=set(),
                 changed_files=["core/config.cpp"],
             )
