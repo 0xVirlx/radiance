@@ -16,8 +16,8 @@
 
 ## Upstream / Fork Diff Impact
 
-<!-- Does this PR modify files outside `libgfx1030/`? If so, explain why and how it stays minimal for clean rebases against `StillDeadcode/radiance`. -->
-- - [ ] Changes are confined to `libgfx1030/` (or docs/CI), **or** changes outside `libgfx1030/` are explained below:
+<!-- Changes outside `libgfx1030/` (such as `core/`, `abi/`, `arch/`, or shared headers/tools) generally belong upstream at https://codeberg.org/StillDeadcode/radiance rather than in this fork. If this PR modifies files outside `libgfx1030/`, explain why it must land here instead of upstream (or link the upstream PR/issue) and how the diff stays minimal for clean rebases. -->
+- - [ ] Changes are confined to `libgfx1030/` (or docs/CI), **or** changes outside `libgfx1030/` are explained below (with an upstream `StillDeadcode/radiance` PR/issue link or reason it must land in this fork):
 
 ## Local & CI Verification
 

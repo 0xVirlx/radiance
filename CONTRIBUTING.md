@@ -56,13 +56,13 @@ Every PR targeting `gfx1030` or `feat/**` runs [`PR CI`](.github/workflows/pr-ci
 
 | Check | What It Verifies |
 |---|---|
-| **PR Policy** | Base branch (`gfx1030`, never `upstream`; `feat/*` requires `stacked-pr` label), `<area>: <summary>` title, required PR template sections, explanation for changes outside `libgfx1030/`, and GPU verification fields when `libgfx1030/` or `.hip` files change |
+| **PR Policy** | Base branch (`gfx1030`, never `upstream`; `feat/*` requires `stacked-pr` label), `<area>: <summary>` title, required PR template sections, prompt/justification under `## Upstream / Fork Diff Impact` when files outside `libgfx1030/` change (preferring upstream PRs at `StillDeadcode/radiance`), and GPU verification fields when `libgfx1030/` or `.hip` files change |
 | **AI Template Audit (Advisory)** | Non-blocking GitHub Models semantic check of PR description vs. changed files |
 | **Static & Hygiene** | `vendor_sums.sh`, `artifact_sums.sh`, `dashboard_embed.py check`, `page_rules.sh`, `gpu_kernel_audit.py` (including PR-modified `libgfx1030` files) |
 | **Host Build & Fast Tests** | Host-only build (`-DRAD_WITH_HIP=OFF`) + `ctest -L '^fast$'` |
 | **HIP gfx1030 Build & Audits** | Cross-compile `libgfx1030`, `r2d_selftest`, engine, and plugins inside `rocm-base:10.2.0`, then run `plugin_symbols`, `kernel_schema_sync`, and `kernel_table_selftest` |
 
-After merging to `gfx1030`, [`RDNA Docker image`](.github/workflows/docker-image.yml) builds and publishes the nightly `ghcr.io/opengfx1030/radiance:gfx1030` image and runs the full host test suite. [`Sync Upstream`](.github/workflows/sync-upstream.yml) fast-forwards `upstream` from Codeberg `StillDeadcode/radiance` `main` daily.
+After merging to `gfx1030`, [`RDNA Docker image`](.github/workflows/docker-image.yml) builds and publishes the nightly `ghcr.io/opengfx1030/radiance:gfx1030` image and runs the full host test suite.
 
 ### CI Caching & Running Locally with `act`
 
@@ -76,7 +76,6 @@ After merging to `gfx1030`, [`RDNA Docker image`](.github/workflows/docker-image
 ### Merge Requirements
 
 - All required checks (`PR Policy` and the 3 `PR CI` checks) must pass and the branch must be up to date with `gfx1030`.
-- Protect `upstream` in GitHub Rulesets (restrict direct pushes/merges) so it remains a clean fast-forward mirror of Codeberg `StillDeadcode/radiance`.
 - At least **1 approving review** from a maintainer/write collaborator (stale approvals are dismissed on new pushes).
 - All review conversations must be resolved.
 - Use concise `<area>: <summary>` commit titles (e.g., `libgfx1030: ...`, `ci: ...`, `core: ...`).

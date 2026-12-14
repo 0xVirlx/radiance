@@ -23,7 +23,7 @@ Respond with raw JSON only (no markdown fences):
 {"pass": true|false, "summary": "<1-2 sentences>", "issues": ["..."]}
 
 Flag issues if:
-1. Files outside libgfx1030/, docs/, .github/, CONTRIBUTING.md, README.md changed without a substantive explanation in Upstream / Fork Diff Impact.
+1. Files outside libgfx1030/, docs/, .github/, CONTRIBUTING.md, README.md changed without clearly explaining why the change belongs in this fork instead of being submitted upstream to Codeberg StillDeadcode/radiance (or linking an upstream PR/issue).
 2. libgfx1030/ or *.hip files changed without concrete GPU hardware + r2d_selftest results in GPU Hardware Verification.
 3. Claims in the PR body contradict the changed file list (e.g., claiming no kernel change while editing .hip files).
 4. The PR states it is AI-generated and not human-verified."""

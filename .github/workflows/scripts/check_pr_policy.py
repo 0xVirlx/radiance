@@ -160,7 +160,9 @@ def evaluate_pr(
                 CheckResult(
                     "upstream_diff_impact",
                     False,
-                    f"PR modifies {len(outside_files)} file(s) outside libgfx1030/ ({sample}{extra}); explain why under `## Upstream / Fork Diff Impact`.",
+                    f"PR modifies {len(outside_files)} file(s) outside libgfx1030/ ({sample}{extra}). "
+                    "General changes outside libgfx1030/ should be submitted upstream to https://codeberg.org/StillDeadcode/radiance; "
+                    "if this must land in this fork, explain why under `## Upstream / Fork Diff Impact` (and link any upstream PR/issue).",
                 )
             )
         else:
@@ -240,6 +242,10 @@ def main() -> int:
         print(f"[{tag}] {r.name}: {r.details}")
         if not r.passed:
             print(f"::error::{r.name}: {r.details}")
+        elif r.name == "upstream_diff_impact" and r.details.startswith("Explained for "):
+            print(
+                "::notice::PR modifies files outside libgfx1030/; prefer opening general fixes/features upstream at https://codeberg.org/StillDeadcode/radiance."
+            )
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
     if summary_path:

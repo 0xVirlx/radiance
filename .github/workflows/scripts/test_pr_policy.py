@@ -138,10 +138,11 @@ class CheckPrPolicyTests(unittest.TestCase):
             )
         )
         self.assertFalse(res_fail["upstream_diff_impact"].passed)
+        self.assertIn("StillDeadcode/radiance", res_fail["upstream_diff_impact"].details)
 
         explained_body = VALID_CI_BODY.replace(
             "explained below:",
-            "explained below:\n  Minimal 2-line addition in `core/config.cpp` to wire the gfx1030 option.",
+            "explained below (with an upstream `StillDeadcode/radiance` PR/issue link or reason it must land in this fork):\n  Minimal 2-line addition in `core/config.cpp` to wire the gfx1030 option.",
         )
         res_pass = results_map(
             check_pr_policy.evaluate_pr(
