@@ -7671,6 +7671,101 @@ TEST(a_gemma4_moe_assistant_with_a_2bit_head_proposes_a_reranked_shortlist) {
     check_gemma4_q2_head(b, gemma4::step);
 }
 
+/* The head reads the tied table, unless the container (or a recipe) holds output.weight as int8
+ * codes with a bf16 scale per row per 128, unrotated: then logits_gemm reads that copy and the
+ * embedding keeps the bf16 table. Every other form of the copy leaves the head on the tied table:
+ * a plain one (bf16, or f32 the builder narrows for the tied view; declared at f32 it would be read
+ * as bf16, since logits_gemm_bf16 has no layout hook) silently, a quantised one the head does not
+ * read (a rotated grid, block fp8, u4) with a note. The test runs a decode step and checks the
+ * weight the issued logits_gemm reads. */
+TEST(gemma4_head_reads_a_quantised_output_copy_only_in_the_form_it_serves) {
+    RadEncoding fp8 = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
+    RadEncoding u4 = rad_enc_affine(RAD_U4, RAD_BF16, 1, 128);
+    rad_enc_add_plane(&u4, "zero", RAD_U4, 1, 128);
+    const struct { const char* what; bool has; RadEncoding enc; bool head, note; } kForms[] = {
+        { "no copy",              false, {},                                     false, false },
+        { "int8, bf16 scale/128", true,  rad_enc_affine(RAD_I8, RAD_BF16, 1, 128), true,  false },
+        { "plain bf16",           true,  rad_enc_plain(RAD_BF16),                false, false },
+        { "plain f32",            true,  rad_enc_plain(RAD_F32),                 false, false },
+        { "rotated int8",         true,  fwht_enc(RAD_I8),                       false, true  },
+        { "int8, f16 scale",      true,  rad_enc_affine(RAD_I8, RAD_F16, 1, 128), false, true },
+        { "block fp8",            true,  fp8,                                    false, true  },
+        { "u4 with a zero",       true,  u4,                                     false, true  },
+    };
+    for (const auto& f : kForms) {
+        std::fprintf(stderr, "  form: %s\n", f.what);
+        RadBuilder b;
+        RadModelMeta meta = gemma4_moe_meta();
+        /* first match wins on a substring: the trunk's attn_output keeps its plain bf16 */
+        b.encs = { { "attn_output", rad_enc_plain(RAD_BF16) } };
+        if (f.has) b.encs.push_back({ "output.weight", f.enc });
+        declare_ok(gemma4::declare, b, meta);
+        check_ops_and_weights(b);
+        const RecOp* lg = find_op(b, "logits_gemm", 0);
+        const RecOp* el = find_op(b, "embed_lookup", 0);
+        REQUIRE(lg != nullptr && el != nullptr);
+        REQUIRE_EQ(lg->w.size(), (size_t)1);
+        const RecWeight& hw = b.weights[(size_t)lg->w[0] - 1];
+        const RecWeight& ew = b.weights[(size_t)el->w[0] - 1];
+        CHECK_EQ(ew.name, std::string("token_embd.weight"));
+        CHECK_EQ(ew.d.dtype, (uint32_t)RAD_BF16);
+        CHECK_EQ(hw.d.access, RAD_ACCESS_VOCAB);
+        CHECK_EQ(hw.d.shard, RAD_SHARD_ROW);
+        CHECK_EQ(hw.d.shape[0], pint(lg, "n_vocab"));
+        CHECK_EQ(hw.d.shape[1], pint(lg, "n_embd"));
+        if (f.head) {
+            CHECK_EQ(hw.name, std::string("output.weight"));
+            CHECK_EQ(hw.d.dtype, (uint32_t)RAD_I8);
+            CHECK(hw.d.planes == nullptr);   /* codes and the scale plane, one weight */
+        } else {
+            CHECK_EQ(hw.name, std::string("token_embd.weight"));
+            CHECK(find_w(b, "output.weight") == nullptr);   /* no second copy is read */
+        }
+        bool noted = false;
+        for (const auto& n : b.notes)
+            noted = noted || n.find("output.weight is not int8") != std::string::npos;
+        CHECK_EQ(noted, f.note);
+        /* The tied table's name map: a checkpoint's own lm_head.weight first, as gemma4_bf16. */
+        const RecMap* mp = find_map(b, "output.weight");
+        REQUIRE(mp != nullptr);
+        REQUIRE(mp->src.size() >= 2);
+        CHECK_EQ(mp->src[0], std::string("lm_head.weight"));
+        CHECK_EQ(mp->src[1], std::string("model.language_model.embed_tokens.weight"));
+
+        /* What a decode step issues: one logits_gemm, reading that head. */
+        StepRun run = run_decode(b, gemma4::step);
+        int n = 0;
+        for (const RecIssue& is : run.c.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (!o || o->op != "logits_gemm") continue;
+            ++n;
+            bool reads_head = false;
+            for (const RadOperand& od : is.opd)
+                if (od.kind == RAD_OPK_WEIGHT && od.handle >= 1 &&
+                    b.weights[od.handle - 1].name == hw.name) reads_head = true;
+            CHECK(reads_head);
+        }
+        CHECK_EQ(n, 1);
+    }
+}
+
+/* gemma4_bf16 always declares output.weight; a plain bf16 or f32 copy is declared bf16 and a
+ * quantised one at its codes' dtype. (The fake builder takes any dtype; the real one narrows a
+ * plain f32 weight declared bf16 on load, rad_builder.cpp's narrow rule, n_sel 1.) */
+TEST(gemma4_bf16_declares_a_plain_bf16_or_f32_head_at_bf16) {
+    for (uint32_t dt : { (uint32_t)RAD_BF16, (uint32_t)RAD_F32, (uint32_t)RAD_I8 }) {
+        RadBuilder b;
+        RadModelMeta meta = gemma4_draft_meta();
+        if (dt == RAD_I8)
+            b.encs = { { "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
+        else              b.encs = { { "output.weight", rad_enc_plain(dt) } };
+        declare_ok(gemma4_bf16::declare, b, meta);
+        const RecWeight* w = find_w(b, "output.weight");
+        REQUIRE(w != nullptr);
+        CHECK_EQ(w->d.dtype, dt == RAD_I8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16);
+    }
+}
+
 /* The sliding group is a window group at the width the attention op reads, the full layers'
  * group is RAD_KV_FULL (arch/gemma4/gemma4.cpp, the KV groups). */
 TEST(gemma4_moe_kv_groups_are_window_and_full_and_the_window_rides_the_op) {
@@ -8466,6 +8561,28 @@ std::vector<const char*> g4moe_assist_vals() {
     return v;
 }
 }  /* namespace */
+
+/* The probe on the 26B-A4B (the model the V620 numbers come from): with its assistant head, the
+ * head's serial depth (3, an operating point, not fixed); with or without it, chained launches
+ * while a drafter speculates (RAD_CHAIN_SPEC: the head's MTP, or --spec-ngram's prompt lookup,
+ * which runs the trunk alone). The core chains only a speculative step. */
+TEST(gemma4_probe_chains_launches_while_a_drafter_speculates) {
+    const std::vector<const char*> keys = g4moe_assist_keys(), vals = g4moe_assist_vals();
+    RadModelMeta with = gemma4_moe_meta();
+    attach_kv(with, keys, vals);
+    RadArchProbe p{};
+    CHECK_OK(gemma4::probe(&with, &p));
+    CHECK_EQ(p.draft_depth, 3);
+    CHECK_EQ(p.draft_depth, gemma4::kHeadDepth);
+    CHECK_EQ(p.draft_depth_fixed, 0);
+    CHECK_EQ(p.chain_pays, RAD_CHAIN_SPEC);
+
+    RadModelMeta plain = gemma4_moe_meta();
+    RadArchProbe r{};
+    CHECK_OK(gemma4::probe(&plain, &r));
+    CHECK_EQ(r.draft_depth, 0);
+    CHECK_EQ(r.chain_pays, RAD_CHAIN_SPEC);
+}
 
 /* (a) The assistant head is declared when the container's `draft.architectures` says
  * Gemma4Assistant: a serial drafter over the trunk's own cache, depth an operating point (not a
@@ -15403,10 +15520,10 @@ struct ArchCases {
             nullptr, 0, {}, 0xffe0279edb231d37ull);
         add("gemma4", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return gemma4::declare(b, &g4m, &c); },
-            gemma4::step, 0, {}, 0x27673eff244740fcull);
+            gemma4::step, 0, {}, 0x5364a651ef15bcb9ull);
         add("gemma4 + DFlash", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 15); return gemma4::declare(b, &g4df, &c); },
-            gemma4::step, 15, {}, 0xfef485d33cd45ca6ull);
+            gemma4::step, 15, {}, 0x1a4ebe069a6deb93ull);
         add("embgemma2", [this](RadBuilder* b) {
                 auto c = eg2_ctx(); return embgemma2::declare(b, eg2.meta(), &c); },
             embgemma2::step, 0, {}, 0xac72c705bc97d2b3ull);
