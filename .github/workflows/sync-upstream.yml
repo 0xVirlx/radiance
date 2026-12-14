@@ -1,0 +1,61 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Check fast-forward status without pushing to upstream
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Mirror Codeberg upstream
+    if: github.repository == 'opengfx1030/radiance'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out upstream branch
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: upstream
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fast-forward upstream from Codeberg StillDeadcode/radiance
+        shell: bash
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          git fetch https://codeberg.org/StillDeadcode/radiance.git refs/heads/main
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "::error::Branch 'upstream' has diverged from Codeberg StillDeadcode/radiance main; manual reconciliation required."
+            exit 1
+          fi
+          local_sha="$(git rev-parse HEAD)"
+          remote_sha="$(git rev-parse FETCH_HEAD)"
+          if [[ "$local_sha" == "$remote_sha" ]]; then
+            echo "upstream is already up to date ($local_sha)."
+            exit 0
+          fi
+          echo "New upstream commits:"
+          git log --oneline "$local_sha..$remote_sha"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "${INPUT_DRY_RUN:-true}" == "true" ]]; then
+            echo "Dry run enabled; skipping push to refs/heads/upstream."
+            exit 0
+          fi
+          git merge --ff-only FETCH_HEAD
+          git push origin HEAD:refs/heads/upstream
