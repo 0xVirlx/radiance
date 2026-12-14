@@ -20,8 +20,8 @@ REQUIRED_SECTIONS = (
 TITLE_RE = re.compile(r"^[a-z0-9][a-z0-9_./-]*:\s+\S")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.M)
-CHECKED_BOX_RE = re.compile(r"^\s*-\s*\[[xX]\]", re.M)
-CONFINED_LINE_RE = re.compile(r"^\s*-\s*\[[ xX]\]\s*Changes are confined.*$", re.M | re.I)
+CHECKED_BOX_RE = re.compile(r"^\s*(?:-\s+)*-\s*\[[xX]\]", re.M)
+CONFINED_LINE_RE = re.compile(r"^\s*(?:-\s+)*-\s*\[[ xX]\]\s*Changes are confined.*$", re.M | re.I)
 PLACEHOLDER_RE = re.compile(r"^(n/?a|none|tbd|todo|-+|—)$", re.I)
 
 ALLOWED_WITHOUT_DIFF_NOTE = ("libgfx1030/", "docs/", ".github/")

@@ -187,6 +187,48 @@ class CheckPrPolicyTests(unittest.TestCase):
         )
         self.assertFalse(res["template_sections"].passed)
 
+    def test_nested_checkboxes_supported_for_scope_and_upstream_impact(self) -> None:
+        nested_body = (
+            VALID_CI_BODY.replace("- [x]", "- - [x]")
+            .replace("- [ ]", "- - [ ]")
+        )
+        res_ok = results_map(
+            check_pr_policy.evaluate_pr(
+                base="gfx1030",
+                title="ci: update template checkboxes",
+                body=nested_body,
+                labels=set(),
+                changed_files=[".github/PULL_REQUEST_TEMPLATE.md"],
+            )
+        )
+        self.assertTrue(all(r.passed for r in res_ok.values()), res_ok)
+
+        res_core_fail = results_map(
+            check_pr_policy.evaluate_pr(
+                base="gfx1030",
+                title="core: expose config flag",
+                body=nested_body,
+                labels=set(),
+                changed_files=["core/config.cpp"],
+            )
+        )
+        self.assertFalse(res_core_fail["upstream_diff_impact"].passed)
+
+        explained_nested = nested_body.replace(
+            "explained below:",
+            "explained below:\n  Minimal 2-line addition in `core/config.cpp`.",
+        )
+        res_core_pass = results_map(
+            check_pr_policy.evaluate_pr(
+                base="gfx1030",
+                title="core: expose config flag",
+                body=explained_nested,
+                labels=set(),
+                changed_files=["core/config.cpp"],
+            )
+        )
+        self.assertTrue(res_core_pass["upstream_diff_impact"].passed)
+
 
 class AiPrAuditTests(unittest.TestCase):
     def test_parse_audit_json_variants(self) -> None:
