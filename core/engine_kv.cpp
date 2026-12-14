@@ -115,7 +115,10 @@ int Engine::configure_kv() {
         for (auto& r : ranks_) still += arena_host_bytes(r->program);
         if (cfg_.checkpoint_slots > 0) {
             int64_t slot = 0;
-            for (auto& r : ranks_) slot += r->kv.checkpoint_bytes();
+            for (auto& r : ranks_) {
+                const int64_t bytes = r->kv.checkpoint_bytes();
+                slot += cfg_.checkpoint_dir.empty() ? align_up(bytes, int64_t{16}) : bytes;
+            }
             still += cfg_.checkpoint_dir.empty()
                          ? slot * cfg_.checkpoint_slots
                          : CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
@@ -158,13 +161,14 @@ int Engine::configure_kv() {
      * holds every rank's shard at its own offset; rank 0's manager hands out ids. Opened only when
      * there is state to snapshot and a prefix cache. */
     {
-        /* Shards can differ in size (heads need not divide evenly), so a slot is the sum of the
-         * ranks' shards, each starting where the previous ends. */
+        /* Pad the pinned stride, not the payload: a short shard tail would otherwise
+         * force byte copies for subsequent ranks. Keep the disk format unchanged. */
         std::vector<int64_t> shard_off(ranks_.size(), 0);
         int64_t slot = 0;
         for (size_t i = 0; i < ranks_.size(); ++i) {
             shard_off[i] = slot;
-            slot += ranks_[i]->kv.checkpoint_bytes();
+            const int64_t bytes = ranks_[i]->kv.checkpoint_bytes();
+            slot += cfg_.checkpoint_dir.empty() ? align_up(bytes, int64_t{16}) : bytes;
         }
         /* A slot holds linear state, a trunk's window (KVGroupPlan::win_snap), or both; a block
          * drafter's window rides beside a trunk's window where the engine snapshots it. */

@@ -8,5 +8,6 @@
 #define G8_SYM_TAG    _bs4
 #define R2D_ATTN_V4   1
 #define R2D_ATTN_GQ   1
+#define G8_UNION      1
 
 #include "r2d_attn_paged_gqa8.hip"
