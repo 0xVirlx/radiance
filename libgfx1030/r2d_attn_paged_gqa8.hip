@@ -360,7 +360,7 @@ enum { AP_GQ_G = AP_OUT + 1, AP_GQ_Q, AP_GQ_S };
  * A row's softmax runs over its selected keys in union order rather than table order, so the bits
  * differ from the per-row form within rounding; the set, the scale and the epilogue are the same.
  * The page ids need not be ordered (a pool's free list need not be): the union is by lookup. */
-constexpr int kG8UnionR = (G8_GQA == 6 || G8_GQA == 4) ? 8 : 5; /* rows/group: 48 at gqa 6 (8*6), 32 at gqa 4 (8*4), 60 at gqa 12 (5*12) */
+constexpr int kG8UnionR = (G8_GQA == 6 || G8_GQA == 4 || G8_GQA == 3) ? 8 : 5;
 constexpr int kG8UnionMinRows = 64;     /* below this the per-row form (decode) */
 constexpr int kG8UnionMaxSp = 520;      /* the selection's pitch it plans for (topk + 1 = 513) */
 constexpr int kG8UnionHashBits = (kG8UnionR > 5) ? 13 : 12;
@@ -562,7 +562,7 @@ static int g8_union_launch(const R2dArgs* a, long long scratch_bytes, RadStream 
     return 0;
 }
 
-#if (G8_GQA == 6 || G8_GQA == 4) && G8_BLOCK_SIZE == 4
+#if (G8_GQA == 6 || G8_GQA == 4 || G8_GQA == 3) && G8_BLOCK_SIZE == 4
 /* Phase 4 toggle: RDNA2-native v_dot8_i32_i4 (sdot8, i4r) and v_dot4c_i32_i8 (sdot4, i6r) QK
  * acceleration with 4 KiB / 8 KiB compressed sK LDS and algebraic midrise offset factoring. */
 #ifndef R2D_KVR_INT_QK
@@ -729,7 +729,7 @@ __global__ __launch_bounds__(256)
 __attribute__((amdgpu_waves_per_eu(4, 8)))
 void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
     static_assert(kG8UnionR == 8, "8 waves serves 8 query rows x G8_GQA heads");
-    constexpr int R_QH = GQA / 2;
+    constexpr int R_QH = (GQA + 1) / 2;
     constexpr int ROWB = r2d_kv_rowb<KVB>();
     constexpr int KSOFF = r2d_kv_ksoff<KVB>();
     constexpr int VSOFF = KSOFF + 2;
@@ -760,7 +760,9 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
     uint32_t qf[R_QH][QW_H * 2];
 #pragma unroll
     for (int r = 0; r < R_QH; ++r) {
-        const int qhead = kvh * GQA + h16 * R_QH + r;
+        // Keep both halves active through all LDS barriers. Duplicate the last
+        // valid query for the unused slot, then suppress its entire epilogue.
+        const int qhead = kvh * GQA + min(h16 * R_QH + r, GQA - 1);
         const size_t job = (size_t)tok * a.q_heads + qhead;
         const uint4 qraw0 = *(const uint4*)((const uint16_t*)a.q + job * 256 + l16 * 8);
         const uint4 qraw1 = *(const uint4*)((const uint16_t*)a.q + job * 256 + (l16 + 16) * 8);
@@ -1058,6 +1060,7 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
     if (tok_g >= rows) return;
 #pragma unroll
     for (int r = 0; r < R_QH; ++r) {
+        if (h16 * R_QH + r >= GQA) continue;
         const int qhead = kvh * GQA + h16 * R_QH + r;
         const size_t job = (size_t)tok_g * a.q_heads + qhead;
         const float lr = l_i[r];
@@ -1166,7 +1169,7 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
 template <int KVB = 0>
 static int g8_union_i8_launch(const R2dArgs* a, long long scratch_bytes, RadStream stream,
                               const R2dGateQuant* gq) {
-    if (!gq || a->cu_q || a->q_len != 1 || a->num_seqs < kG8UnionMinRows || a->k_descale ||
+    if ((!gq && G8_GQA != 3) || a->cu_q || a->q_len != 1 || a->num_seqs < kG8UnionMinRows || a->k_descale ||
         a->v_descale || a->window != 0 || a->kv_rep > 1 || a->q_ld != 0 || a->chain ||
         a->head_dim != 256 || a->block_size != 4 || a->kv_heads <= 0 ||
         a->q_heads / a->kv_heads != G8_GQA || a->max_blocks > kG8UnionMaxSp || a->splits > 1)
@@ -1190,7 +1193,12 @@ static int g8_union_i8_launch(const R2dArgs* a, long long scratch_bytes, RadStre
     u.seqused_k = pl.gctx;
     u.umask = pl.m;
     u.splits = 1;
-    if (gq->rot)
+    if (!gq) {
+        if constexpr (G8_GQA == 3) {
+            hipLaunchKernelGGL((r2d_attn_qsa_union_i8_kernel<0, G8_GQA, KVB>), dim3(1, a->kv_heads, (unsigned)G),
+                               dim3(256), 0, s, u, R2dGateQuant{});
+        }
+    } else if (gq->rot)
         hipLaunchKernelGGL((r2d_attn_qsa_union_i8_kernel<3, G8_GQA, KVB>), dim3(1, a->kv_heads, (unsigned)G),
                            dim3(256), 0, s, u, *gq);
     else if (gq->i8)
@@ -1202,7 +1210,7 @@ static int g8_union_i8_launch(const R2dArgs* a, long long scratch_bytes, RadStre
     CHK8();
     return 0;
 }
-#endif  /* (G8_GQA == 6 || G8_GQA == 4) && G8_BLOCK_SIZE == 4 */
+#endif  /* i8 union */
 #endif  /* G8_UNION && R2D_ATTN_GQ && R2D_ATTN_H256 */
 
 #if R2D_ATTN_GQ && R2D_ATTN_H256 && (G8_GQA == 6 || G8_GQA == 4) && G8_BLOCK_SIZE == 4
@@ -2188,7 +2196,7 @@ extern "C" int GQ_SYM(r2d_rad_attn_decode_gq_h256_gqa, _fp8)(const RadArgs* a, R
     R2dGateQuant gq{};
     const int gc = g8_gate_quant_args(a, r, &gq);
     if (gc != RAD_OK) return gc;
-#if G8_UNION
+#if G8_UNION && G8_GQA != 3
     const int uc = g8_union_launch(&r, (long long)a->scratch_bytes, s, &gq);
     if (uc <= 0) return uc;
 #endif
@@ -2311,8 +2319,9 @@ extern "C" int GQ_SYM(r2d_rad_attn_decode_h128_gqa, _i8)(const RadArgs* a, RadSt
 template <int KVB = 0>
 static inline int g8_maybe_union_i8_launch(const R2dArgs* a, long long scratch_bytes,
                                            RadStream s, const R2dGateQuant* gq) {
-#if G8_UNION && R2D_ATTN_GQ && R2D_ATTN_H256 && (G8_GQA == 6 || G8_GQA == 4) && G8_BLOCK_SIZE == 4
-    return g8_union_i8_launch<KVB>(a, scratch_bytes, s, gq);
+#if G8_UNION && R2D_ATTN_GQ && R2D_ATTN_H256 && (G8_GQA == 6 || G8_GQA == 4 || G8_GQA == 3) && G8_BLOCK_SIZE == 4
+    if constexpr (G8_GQA == 3 && KVB != 0) return 1;
+    else return g8_union_i8_launch<KVB>(a, scratch_bytes, s, gq);
 #else
     (void)a; (void)scratch_bytes; (void)s; (void)gq;
     return 1;
@@ -2362,6 +2371,10 @@ extern "C" int GQ_SYM(r2d_rad_attn_decode_h256_gqa, _##TAG)(const RadArgs* a, Ra
     const int rc = g8_decode_common(a, &r, 256, ROWB);                                         \
     if (rc != RAD_OK) return rc;                                                               \
     if constexpr ((KVB) != 0) r.i4r_rot = rad_kv_i4r_rot_mask();                               \
+    if constexpr (G8_GQA == 3 && (KVB) == 0) {                                                 \
+        const int uc = g8_maybe_union_i8_launch<KVB>(&r, (long long)a->scratch_bytes, s, nullptr); \
+        if (uc <= 0) return uc;                                                               \
+    }                                                                                         \
     const int fc = g8_maybe_decode_i8_fdot2_launch<KVB>(&r, s);                                \
     if (fc <= 0) return fc;                                                                    \
     return g8_decode_launch<256, 0, (XOPT)>(&r, s);                                            \

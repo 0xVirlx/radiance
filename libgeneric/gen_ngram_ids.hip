@@ -54,6 +54,7 @@ enum { kNgMaxShift = 8, kNgThreads = 256 };
     const int32_t* __restrict__ nacc, int32_t* __restrict__ ids, uint32_t heads,                \
     uint32_t ngram, uint32_t per, uint32_t W, long long eos, uint32_t ids_ld,                   \
     int32_t* __restrict__ ahead, uint32_t n_ahead, uint32_t ahead_ld
+template <uint32_t Lanes>
 __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
 
     const uint32_t s   = blockIdx.y;
@@ -69,7 +70,10 @@ __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
     const uint32_t slen = eot - bos;
     const bool warm = !hini || hini[s] != 0;
     const long long o = nacc ? (long long)nacc[s] - 1 : 0;
-    const uint32_t lt = blockIdx.x * kNgThreads + threadIdx.x;   /* this thread's row, in-sequence */
+    // Consecutive lanes write adjacent heads in the mapped host buffer.
+    // All tokens that read prior state must still belong to block zero.
+    static_assert(kNgThreads % Lanes == 0 && kNgThreads / Lanes >= kNgMaxShift);
+    const uint32_t lt = blockIdx.x * (kNgThreads / Lanes) + threadIdx.x / Lanes;
 
     /* The following prompt continues the last sequence: its tokens sit in `tok` after the step's,
      * so a row past the sequence's end hashes exactly as it will when the next step runs it, and
@@ -106,7 +110,7 @@ __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
             ++blk;
             int32_t* const row = lt < slen ? ids + (long long)t * ids_ld
                                            : ahead + (long long)(lt - slen) * ahead_ld;
-            for (uint32_t j = 0; j < per; ++j) {
+            for (uint32_t j = threadIdx.x % Lanes; j < per; j += Lanes) {
                 const uint32_t h = (uint32_t)blk * per + j;
                 row[h] = (int32_t)(ng_floor_mod(mixed, vsz[h]) + off[h]);
             }
@@ -147,11 +151,11 @@ __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
 
 /* The kernel around the body, whose blocks return where their work ends: CH `r4dchain` is the
  * chained form (r4d_chain.h). */
-template <class CH>
+template <class CH, uint32_t Lanes = 1>
 __global__ __launch_bounds__(kNgThreads)
 void ngram_ids_kernel(NGRAM_IDS_PARAMS) {
     if (CH::on) gen_chain_wait();
-    ngram_ids_body(tok, state, cu, mult, vsz, off, sidx, hini, nacc, ids, heads, ngram, per, W, eos, ids_ld, ahead, n_ahead, ahead_ld);
+    ngram_ids_body<Lanes>(tok, state, cu, mult, vsz, off, sidx, hini, nacc, ids, heads, ngram, per, W, eos, ids_ld, ahead, n_ahead, ahead_ld);
     if (CH::on) gen_chain_done();
 }
 #undef NGRAM_IDS_PARAMS
@@ -309,9 +313,13 @@ extern "C" int gen_rad_ngram_ids(const RadArgs* a, RadStream stream) {
     /* (token tiles, sequences). Tiles are sized by the batch's total token count, an upper bound on
      * any one sequence's; a short sequence's extra blocks find their rows past its end. A
      * per-sequence count would mean reading `cu` on the host. */
-    const uint32_t tiles = (uint32_t)((T + A + kNgThreads - 1) / kNgThreads);
-#define GEN_NGI(CH_)                                                                             \
-    GEN_EMIT(stream, ngram_ids_kernel<CH_>, dim3(tiles, (uint32_t)N), dim3(kNgThreads),         \
+    constexpr uint32_t lanes = 8;
+    const bool wide = T >= kNgThreads && per == lanes && !nacc;
+    const uint32_t rows_per_tile = wide ? kNgThreads / lanes : kNgThreads;
+    const uint32_t tiles = (uint32_t)((T + A + rows_per_tile - 1) / rows_per_tile);
+    using WideKernelTag = GenUnchained;
+#define GEN_NGI(CH_, LANES_)                                                                     \
+    GEN_EMIT(stream, (ngram_ids_kernel<CH_, LANES_>), dim3(tiles, (uint32_t)N), dim3(kNgThreads), \
              0,                                                                                  \
              (const int32_t*)gen_addr(tok), (int32_t*)gen_addr(st),                              \
              (const int32_t*)gen_addr(cu), (const long long*)gen_addr(mult),                     \
@@ -323,8 +331,9 @@ extern "C" int gen_rad_ngram_ids(const RadArgs* a, RadStream stream) {
              (uint32_t)per, (uint32_t)W, eos, (uint32_t)ids_ld,                                  \
              A > 0 ? (int32_t*)gen_addr(ahd) : nullptr, (uint32_t)A,                             \
              (uint32_t)ahead_ld)
-    const int rc = gen_geti_or(a, "chain", 0) != 0 && T <= 64 ? GEN_NGI(r4dchain)
-                                                               : GEN_NGI(GenUnchained);
+    const int rc = wide ? GEN_NGI(WideKernelTag, lanes) :
+                   gen_geti_or(a, "chain", 0) != 0 && T <= 64 ? GEN_NGI(r4dchain, 1)
+                                                               : GEN_NGI(GenUnchained, 1);
 #undef GEN_NGI
     return rc;
 }

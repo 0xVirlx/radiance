@@ -1216,13 +1216,12 @@ extern "C" int r2d_rad_ar_twoshot_8rank_exact(const RadArgs* a, RadStream s) {
     const long long asked = r2d_pgeti_or(a->p, a->n_p, "pieces", in->pieces);
     if (asked < 0 || asked > R2D_AR_TS_MAX_PIECES) return RAD_E_INVAL;
     const long long pieces = ar8_pieces_for(in, c.numel, asked);
-    /* Both for measuring a board (r2d_selftest --perfar8), never set by the engine: `timeline` a
-     * device buffer of nblocks * R2D_AR_TL_WORDS int64 stamps (halo.h), `form` a schedule other than
-     * lockstep (r2d_ar_shards.h). Lockstep is the serving form: on eight R9700 the ring form takes
-     * 2-6% less time for 8 and 16 MiB messages, but at TP8 the split form, which includes the ring
-     * order, moves neither prefill nor decode beyond run-to-run noise. */
+    // Large exact BF16 messages benefit from rotating the peer order on eight V620s.
+    // Keep explicit benchmark forms authoritative and small payloads in lockstep.
+    const auto serving_form = in->dtype == 0 && c.numel >= 524288
+        ? R2D_AR8_FORM_RING : R2D_AR8_FORM_LOCKSTEP;
     const long long timeline = r2d_pgeti_or(a->p, a->n_p, "timeline", 0);
-    const long long form = r2d_pgeti_or(a->p, a->n_p, "form", R2D_AR8_FORM_LOCKSTEP);
+    const long long form = r2d_pgeti_or(a->p, a->n_p, "form", serving_form);
     if (form < R2D_AR8_FORM_LOCKSTEP || form > R2D_AR8_FORM_SPLIT) return RAD_E_INVAL;
     R2D_TRY("ar_twoshot_8rank_exact",
         r2d_ar_twoshot_8rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],

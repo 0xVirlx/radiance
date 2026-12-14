@@ -2437,7 +2437,8 @@ int Engine::plan() {
             probe.set_drafter_window_snapshot(drafter_window_snap(r->program));
             if (declare_ring_windows(probe, r->program) == RAD_OK &&
                 probe.plan_groups(r->program.kv_groups, cfg_) == RAD_OK) {
-                ck_slot += probe.checkpoint_bytes();
+                const int64_t shard_bytes = probe.checkpoint_bytes();
+                ck_slot += cfg_.checkpoint_dir.empty() ? align_up(shard_bytes, int64_t{16}) : shard_bytes;
                 /* The budget must see the streamed plan before it sizes the pool: a streamed group's
                  * ceiling is max(ring, one layer of its context), not its whole cache
                  * (docs/KV-STREAMING.md §4.1). */
