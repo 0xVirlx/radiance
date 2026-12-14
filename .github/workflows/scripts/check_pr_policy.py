@@ -22,6 +22,12 @@ HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.M)
 CHECKED_BOX_RE = re.compile(r"^\s*(?:-\s+)*-\s*\[[xX]\]", re.M)
 CONFINED_LINE_RE = re.compile(r"^\s*(?:-\s+)*-\s*\[[ xX]\]\s*Changes are confined.*$", re.M | re.I)
+OUTSIDE_ACK_LINE_RE = re.compile(r"^\s*(?:-\s+)*-\s*\[[ xX]\]\s*Changes touch files outside.*$", re.M | re.I)
+OUTSIDE_ACK_CHECKED_RE = re.compile(r"^\s*(?:-\s+)*-\s*\[[xX]\]\s*Changes touch files outside.*$", re.M | re.I)
+LEGACY_COMBINED_CHECKED_RE = re.compile(
+    r"^\s*(?:-\s+)*-\s*\[[xX]\]\s*Changes are confined.*explained below.*$",
+    re.M | re.I,
+)
 PLACEHOLDER_RE = re.compile(r"^(n/?a|none|tbd|todo|-+|—)$", re.I)
 
 ALLOWED_WITHOUT_DIFF_NOTE = ("libgfx1030/", "docs/", ".github/")
@@ -152,17 +158,31 @@ def evaluate_pr(
             )
         )
     else:
-        impact_text = CONFINED_LINE_RE.sub("", sections["Upstream / Fork Diff Impact"]).strip()
-        if is_placeholder(impact_text):
-            sample = ", ".join(f"`{f}`" for f in outside_files[:5])
-            extra = f" (+{len(outside_files) - 5} more)" if len(outside_files) > 5 else ""
+        raw_impact = sections["Upstream / Fork Diff Impact"]
+        acked = bool(
+            OUTSIDE_ACK_CHECKED_RE.search(raw_impact)
+            or LEGACY_COMBINED_CHECKED_RE.search(raw_impact)
+        )
+        impact_text = OUTSIDE_ACK_LINE_RE.sub("", CONFINED_LINE_RE.sub("", raw_impact)).strip()
+        sample = ", ".join(f"`{f}`" for f in outside_files[:5])
+        extra = f" (+{len(outside_files) - 5} more)" if len(outside_files) > 5 else ""
+        if not acked:
             results.append(
                 CheckResult(
                     "upstream_diff_impact",
                     False,
                     f"PR modifies {len(outside_files)} file(s) outside libgfx1030/ ({sample}{extra}). "
-                    "General changes outside libgfx1030/ should be submitted upstream to https://codeberg.org/StillDeadcode/radiance; "
-                    "if this must land in this fork, explain why under `## Upstream / Fork Diff Impact` (and link any upstream PR/issue).",
+                    "Check the outside-libgfx1030/ upstream acknowledgment checkbox under `## Upstream / Fork Diff Impact` "
+                    "confirming general changes should be opened by you at https://codeberg.org/StillDeadcode/radiance (not by opengfx1030).",
+                )
+            )
+        elif is_placeholder(impact_text):
+            results.append(
+                CheckResult(
+                    "upstream_diff_impact",
+                    False,
+                    f"PR modifies {len(outside_files)} file(s) outside libgfx1030/ ({sample}{extra}); "
+                    "link the upstream `StillDeadcode/radiance` PR or explain why this is needed in the fork under `## Upstream / Fork Diff Impact`.",
                 )
             )
         else:

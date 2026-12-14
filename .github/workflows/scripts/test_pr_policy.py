@@ -230,6 +230,62 @@ class CheckPrPolicyTests(unittest.TestCase):
         )
         self.assertTrue(res_core_pass["upstream_diff_impact"].passed)
 
+    def test_two_checkbox_upstream_ack_enforcement(self) -> None:
+        two_box_template = VALID_CI_BODY.replace(
+            "- [x] Changes are confined to `libgfx1030/` (or docs/CI), **or** changes outside `libgfx1030/` are explained below:",
+            "- - [x] Changes are confined to `libgfx1030/` (or docs/CI).\n"
+            "- - [ ] Changes touch files outside `libgfx1030/` — I understand general changes should be opened by me as an upstream PR at `StillDeadcode/radiance` (not by `opengfx1030`), and I linked the upstream PR or explained why this is needed in the fork below:",
+        )
+
+        # Confined files pass with confined box checked.
+        res_confined = results_map(
+            check_pr_policy.evaluate_pr(
+                base="gfx1030",
+                title="ci: update template",
+                body=two_box_template,
+                labels=set(),
+                changed_files=[".github/PULL_REQUEST_TEMPLATE.md"],
+            )
+        )
+        self.assertTrue(res_confined["upstream_diff_impact"].passed)
+
+        # Outside files fail if only confined box is checked (even with text).
+        with_text_only = two_box_template.replace(
+            "fork below:",
+            "fork below:\n  Some explanation.",
+        )
+        res_wrong_box = results_map(
+            check_pr_policy.evaluate_pr(
+                base="gfx1030",
+                title="core: expose config flag",
+                body=with_text_only,
+                labels=set(),
+                changed_files=["core/config.cpp"],
+            )
+        )
+        self.assertFalse(res_wrong_box["upstream_diff_impact"].passed)
+        self.assertIn("StillDeadcode/radiance", res_wrong_box["upstream_diff_impact"].details)
+
+        # Outside files pass only when outside-ack box is checked AND explanation/link is provided.
+        acked_with_text = (
+            two_box_template.replace("- - [x] Changes are confined", "- - [ ] Changes are confined")
+            .replace("- - [ ] Changes touch files outside", "- - [x] Changes touch files outside")
+            .replace(
+                "fork below:",
+                "fork below:\n  Opened upstream at https://codeberg.org/StillDeadcode/radiance/pulls/1.",
+            )
+        )
+        res_acked = results_map(
+            check_pr_policy.evaluate_pr(
+                base="gfx1030",
+                title="core: expose config flag",
+                body=acked_with_text,
+                labels=set(),
+                changed_files=["core/config.cpp"],
+            )
+        )
+        self.assertTrue(res_acked["upstream_diff_impact"].passed)
+
 
 class AiPrAuditTests(unittest.TestCase):
     def test_parse_audit_json_variants(self) -> None:
