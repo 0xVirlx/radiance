@@ -720,12 +720,15 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
 
     /* --draft-depth adaptive: every row starts a chain; a greedy row (no draw) has no law. */
     const bool adepth = depth_cfg_.on && n > 0;
+    bool any_law = false;
     depth_load_step_ = false;
     if (adepth) {
         depth_seen_ = 0;
         for (bool& b : depth_issued_) b = false;
         for (int i = 0; i < n; ++i) {
-            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], couple_draw_stage_[(size_t)i].mode != 1);
+            const bool lawless = couple_draw_stage_[(size_t)i].mode != 1;
+            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], lawless);
+            if (!lawless) any_law = true;
             depth_of_[(size_t)i] = 0;
         }
         /* --draft-depth-load: the next verify's rows beside the drafting sequences' (the plan's
@@ -743,7 +746,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
          * rd - 1 - lag holds (sched/draft_depth.h); the pass runs while any row goes on. */
         if (adepth && rd >= 2) {
             const int need = draft_depth_need(depth_cfg_, rd);
-            if (need >= 1) RAD_TRY(depth_observe_upto(need, n, so));
+            if (need >= 1 && any_law) RAD_TRY(depth_observe_upto(need, n, so));
             bool any = false;
             if (depth_load_step_)
                 any = draft_depth_go_load(depth_cfg_, depth_row_.data(), n, rd, depth_other_rows_);
@@ -818,7 +821,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         else if (drafted > 0) serial_done_ = 1;
         /* This round's states to the host, when a later round's decision reads them. */
         /* The late choice reads every round but the last. */
-        if (adepth && serial_done_ == (rd > 0 ? rd : 1) &&
+        if (adepth && any_law && serial_done_ == (rd > 0 ? rd : 1) &&
             (serial_done_ <= draft_depth_need(depth_cfg_, rounds) ||
              (depth_load_step_ && depth_cfg_.late)))
             RAD_TRY(depth_readback_issue(serial_done_, n));
@@ -827,7 +830,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     /* The late choice (--draft-depth-load-late): every row's verified prefix again, from the
      * rounds read by now and the wait for all but the last (it is still running, so the card is
      * not held up as long as the wait and the next step's issue fit in it). */
-    if (adepth && depth_load_step_ && depth_cfg_.late && serial_done_ >= 2) {
+    if (adepth && any_law && depth_load_step_ && depth_cfg_.late && serial_done_ >= 2) {
         const int upto = std::max(depth_seen_, serial_done_ - std::max(0, depth_cfg_.late_lag));
         if (upto > depth_seen_) RAD_TRY(depth_observe_upto(upto, n, so));
         draft_depth_select(depth_cfg_, depth_row_.data(), n, serial_done_, depth_other_rows_);

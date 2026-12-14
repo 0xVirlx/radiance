@@ -381,6 +381,7 @@ struct MoeQ {
         rad_buf logits  = 0;   /* [max_tok, n_expert_all] bf16, the model's expert count */
         rad_buf ids     = 0;   /* [max_tok, top_k]      i32 */
         rad_buf ew      = 0;   /* [max_tok, top_k]      F32 for sigmoid_router, BF16 otherwise */
+        rad_buf ids_part = 0, ew_part = 0;
         rad_buf eoff    = 0;   /* [n_expert + 1]        i32 */
         rad_buf ecnt    = 0;   /* [n_expert]            i32 */
         /* Above 0, `ecnt` is the model's routing table (rad_route_table), [layers, ecnt_pitch],
@@ -486,6 +487,7 @@ struct MoeQ {
     int64_t    sh_down_first_lo = 0, sh_down_first_hi = 0;
     LinearQ    sh_gate_up{}, sh_down{};
     rad_op op_router = 0, op_topk = 0, op_scatter = 0;
+    rad_op op_topk_part = 0, op_ag_ids = 0, op_ag_ew = 0;
     /* `op_scatter` is moe_scatter_inv and `op_gather` moe_gather_inv: the sort writes `w.inv` and
      * the gather reads it (Wire::inv). */
     bool   scatter_inv = false, gather_inv = false;
@@ -1415,6 +1417,29 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                RAD_STR("dtype", g.dtype)),
                     RAD_NOWEIGHTS),
                 {w.logits}, {w.ids, w.ew});
+    if (g.world > 1 && !w_router_bias && w.ids_part && w.ew_part &&
+        c.rows >= 4 * g.world && rad_op_declared(b, "all_gather")) {
+        const int64_t rpart = c.rows / g.world;
+        op_topk_part = rw(b, RAD_OP(b, "router_topk",
+                             RAD_PARAMS(RAD_RANGE("M", 1, rpart), RAD_INT("n_expert", c.n_expert_all),
+                                        RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
+                                        RAD_STR("dtype", g.dtype)),
+                             RAD_NOWEIGHTS),
+                          {w.logits}, {w.ids_part, w.ew_part});
+        op_ag_ids = rw(b, RAD_OP(b, "all_gather",
+                           RAD_PARAMS(RAD_INT("world_size", g.world),
+                                      RAD_RANGE("numel", 4 * c.top_k, rpart * c.top_k),
+                                      RAD_STR("dtype", "f32")),
+                           RAD_NOWEIGHTS),
+                       {w.ids_part}, {w.ids});
+        op_ag_ew  = rw(b, RAD_OP(b, "all_gather",
+                           RAD_PARAMS(RAD_INT("world_size", g.world),
+                                      RAD_RANGE("numel", 8 * c.top_k, rpart * c.top_k),
+                                      RAD_STR("dtype", g.dtype)),
+                           RAD_NOWEIGHTS),
+                       {w.ew_part}, {w.ew});
+        if (!op_topk_part || !op_ag_ids || !op_ag_ew) return RAD_E_INVAL;
+    }
     }
     /* Protected experts are sorted last (`protect`); layers without them declare no protect
      * list, so it is the last parameter and cut off. */
@@ -2526,6 +2551,12 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const bool sfused = op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
     const bool sh_router = shared && T <= sh_router_rows && c.sigmoid_router && !sfused &&
                            !(glm_router.masked() && vl_mask_);
+    const bool r_shard = op_topk_part && op_ag_ids && op_ag_ew &&
+                         !c.sigmoid_router && !c.ext_router && !w_router_bias &&
+                         !rfused && !sfused && rows >= 512 &&
+                         (rows % (4 * g.world)) == 0 &&
+                         (((rows / g.world) * k * 2) % 16) == 0 &&
+                         (((rows / g.world) * k * 4) % 16) == 0;
     if (sfused) {
         glm_router.project(c_, r0, rows, r0);
         RAD_ISSUE_N(c_, op_sigmoid_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
@@ -2556,6 +2587,18 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     else if (w_router_bias)
         RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
                     RAD_W(w_router_bias), RAD_NONE, brow_slice(w.logits, r0, rows, ne_all));
+    else if (r_shard) {
+        const int64_t sr = rows / g.world;
+        const int64_t rr0 = r0 + (int64_t)g.rank * sr;
+        RAD_ISSUE_N(c_, op_router, sr, brow_slice(w.h.x, rr0, sr, g.n_embd), RAD_W(w_router),
+                    brow_slice(w.logits, r0, sr, ne_all));
+        RAD_ISSUE_N(c_, op_topk_part, sr, brow_slice(w.logits, r0, sr, ne_all),
+                    brows(w.ids_part, sr), brows(w.ew_part, sr));
+        RAD_ISSUE_N(c_, op_ag_ids, sr * k, brows(w.ids_part, sr),
+                    brow_slice(w.ids, r0, rows, k));
+        RAD_ISSUE_N(c_, op_ag_ew, sr * k, brows(w.ew_part, sr),
+                    brow_slice(w.ew, r0, rows, k));
+    }
     else
         RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, r0, rows, ne_all));
@@ -2564,6 +2607,14 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         /* the fused router wrote all five */
     } else if (c.ext_router && ext_scatter) {
         /* the caller already wrote ids, ew, sorted, eoff and ecnt */
+    } else if (r_shard) {
+        if (scatter_inv)
+            RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
+                        brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt,
+                        brows(w.inv, rows * k));
+        else
+            RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
+                        brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt);
     } else if (op_topk_scatter && rows <= topk_scatter_rows) {
         RAD_ISSUE_N(c_, op_topk_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
                     brow_slice(w.ids, r0, rows, k), brow_slice(w.ew, r0, rows, k),

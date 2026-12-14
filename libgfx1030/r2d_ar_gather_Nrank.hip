@@ -316,3 +316,164 @@ void r2d_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scrat
                            dtype, rank, row_elems, stream, nblocks, nthreads, drain, acq, pub,
                            0L, 0L, dpitch, spitch);
 }
+
+// ---- Split-kernel 4-rank coarse-scratch all-gather (gfx1030) ----
+__global__ __launch_bounds__(512) void r2d_ar_gather4_push_kernel(
+    const int4* __restrict__ in4, R2dArWidePeers<int4, 3> peers,
+    const unsigned int* __restrict__ seq_ctrs, int n16, int slot_stride16,
+    int rank, int row16, int sp16) {
+  const int parity = (int)((__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
+                                              __HIP_MEMORY_SCOPE_AGENT) + 1u) & 1u);
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x;
+  const int w = (n16 + nb - 1) / nb;
+  const int start = b * w;
+  const int end = (start + w < n16) ? (start + w) : n16;
+
+  for (int step = 1; step <= 3; ++step) {
+    const int dst_rank = rank ^ step;
+    const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
+    int4* dst = peers.scratch[p] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
+    for (int k = start + tid; k < end; k += 512)
+      dst[k] = in4[r2d_g_src_ws(k, row16, n16, sp16)];
+  }
+}
+
+__global__ __launch_bounds__(32) void r2d_ar_gather4_barrier_kernel(
+    R2dArWidePeers<int4, 3> peers, unsigned int* __restrict__ my_flags,
+    unsigned int* __restrict__ seq_ctrs, int rank, long long* gate) {
+  const unsigned int tid = threadIdx.x;
+  if (tid < 3u) {
+    unsigned int dummy = __hip_atomic_load((const unsigned int*)peers.scratch[tid],
+                                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    asm volatile("s_waitcnt vmcnt(0)" : : "v"(dummy) : "memory");
+  }
+  __syncthreads();
+
+  __shared__ unsigned int s_seq, s_slot;
+  r2d_ar_seq_take(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot, 1u);
+  const unsigned int val = 2u * s_seq;
+
+  if (tid == 0u) {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+#pragma unroll
+    for (int p = 0; p < 3; ++p)
+      r2d_ar_store_sys_rlx(&peers.flags[p][rank], val);
+  }
+  if (tid < 3u) {
+    const unsigned int* f = &my_flags[peers.rank[tid]];
+    unsigned long long z = 0;
+    while ((int)(r2d_ar_load_sys_rlx(f) - val) < 0) {
+      __builtin_amdgcn_s_sleep(2);
+      if (++z > R2D_AR_SPIN_MAX) __builtin_trap();
+    }
+  }
+  __syncthreads();
+  if (gate && tid == 0u) {
+    const long long w = r2d_ar_link_word(gate, 0u);
+    if (w & 1) __hip_atomic_fetch_add(gate, -1LL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+}
+
+__global__ __launch_bounds__(512) void r2d_ar_gather4_place_kernel(
+    const int4* __restrict__ in4, const int4* __restrict__ my_base, int4* __restrict__ out4,
+    const unsigned int* __restrict__ seq_ctrs, int n16, int slot_stride16,
+    int rank, int row16, int dp16, int sp16) {
+  const int parity = (int)(__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
+                                             __HIP_MEMORY_SCOPE_AGENT) & 1u);
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x;
+  const int w = (n16 + nb - 1) / nb;
+  const int start = b * w;
+  const int end = (start + w < n16) ? (start + w) : n16;
+
+  const int4* src[4];
+#pragma unroll
+  for (int r = 0; r < 4; ++r)
+    src[r] = (r == rank) ? in4
+                         : (my_base + ((size_t)parity * 4 + r) * (size_t)slot_stride16);
+
+  for (int k = start + tid; k < end; k += 512) {
+    const int k0 = r2d_g_src_ws(k, row16, n16, sp16);
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+      out4[r2d_g_dst_ws(k, row16, n16, r, dp16)] = src[r][r == rank ? k0 : k];
+  }
+}
+
+extern "C" void r2d_ar_gather_4rank_coarse(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2, long my_scratch,
+    long my_flags, long seq_ctrs, long slot_stride16, long inp, long out,
+    long n_elem, long dtype, long rank, long row_elems, long stream,
+    long nblocks, long gate, long dpitch, long spitch) {
+  constexpr int WS = 4;
+  constexpr int NPEERS = 3;
+  if (rank < 0 || rank >= WS)
+    throw std::runtime_error("all_gather coarse: rank out of range");
+  const int esize = (dtype == 2) ? 4 : 2;
+  const long nbytes = (long)n_elem * esize;
+  if (nbytes % 16 != 0) throw std::runtime_error("all_gather coarse: n_elem*esize not 16B-aligned");
+  const long n16l = nbytes / 16;
+  if (n16l > (long)slot_stride16)
+    throw std::runtime_error("all_gather coarse: message exceeds slot stride");
+  const int n16 = (int)n16l;
+
+  long rowb = (long)row_elems * esize;
+  if (row_elems > 0 && (rowb % 16 != 0 || nbytes % rowb != 0))
+    throw std::runtime_error("all_gather coarse: row is not a whole number of 16B words");
+  const int row16 = row_elems > 0 ? (int)(rowb / 16) : 0;
+  const long dpb = (long)dpitch * esize;
+  if (dpitch > 0 && (row16 <= 0 || dpb % 16 != 0 || dpitch < (long)WS * row_elems))
+    throw std::runtime_error("all_gather coarse: bad output pitch");
+  const int dp16 = dpitch > 0 ? (int)(dpb / 16) : WS * row16;
+  const long spb = (long)spitch * esize;
+  if (spitch > 0 && (row16 <= 0 || spb % 16 != 0 || spitch < row_elems))
+    throw std::runtime_error("all_gather coarse: bad input pitch");
+  const int sp16 = spitch > 0 ? (int)(spb / 16) : row16;
+
+  int nb = (int)nblocks;
+  if (nb < 1) nb = 16;
+  if (nb > n16) nb = n16;
+  if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
+
+  const long ps[NPEERS] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long pf[NPEERS] = {peer_flags0, peer_flags1, peer_flags2};
+  R2dArWidePeers<int4, NPEERS> peers{};
+  for (int i = 0; i < NPEERS; ++i) {
+    if (!ps[i] || !pf[i])
+      throw std::runtime_error("all_gather coarse: null peer pointer");
+    peers.scratch[i] = (int4*)ps[i];
+    peers.flags[i] = (unsigned int*)pf[i];
+    peers.rank[i] = (i < (int)rank) ? i : i + 1;
+  }
+
+  const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
+  const long flag_bytes = (long)WS * (long)sizeof(unsigned int);
+  r2d_ar_check_extent(my_scratch, slot_bytes, "all_gather coarse", "my_scratch");
+  r2d_ar_check_extent(my_flags, flag_bytes, "all_gather coarse", "my_flags");
+  r2d_ar_check_extent(seq_ctrs, 2L * R2D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                      "all_gather coarse", "seq_ctrs");
+  for (int i = 0; i < NPEERS; ++i) {
+    r2d_ar_check_extent(ps[i], slot_bytes, "all_gather coarse", "peer scratch");
+    r2d_ar_check_extent(pf[i], flag_bytes, "all_gather coarse", "peer flags");
+  }
+
+  hipStream_t st = (hipStream_t)stream;
+  auto chk_launch = [&]() {
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess)
+      throw std::runtime_error(std::string("all_gather coarse: ") + hipGetErrorString(err));
+  };
+  r2d_ar_gather4_push_kernel<<<nb, 512, 0, st>>>(
+      (const int4*)inp, peers, (const unsigned int*)seq_ctrs, n16, (int)slot_stride16,
+      (int)rank, row16, sp16);
+  chk_launch();
+  r2d_ar_hip_sys_fence(st);
+  r2d_ar_gather4_barrier_kernel<<<1, 32, 0, st>>>(
+      peers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank, (long long*)gate);
+  chk_launch();
+  r2d_ar_hip_sys_fence(st);
+  r2d_ar_gather4_place_kernel<<<nb, 512, 0, st>>>(
+      (const int4*)inp, (const int4*)my_scratch, (int4*)out,
+      (const unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank, row16, dp16, sp16);
+  chk_launch();
+}

@@ -14096,7 +14096,9 @@ TEST(flashnext_draft_head_gathers_whole_candidate_rows_at_two_ranks) {
     const RecOp* topk = nullptr;
     for (const auto& o : b.ops)
         if (o.op == "row_topk" && param(&o, "vocab_off")) topk = &o;
-    const RecOp* ag = find_op(b, "all_gather");
+    const RecOp* ag = nullptr;
+    for (const auto& o : b.ops)
+        if (o.op == "all_gather" && param(&o, "row")) { ag = &o; break; }
     REQUIRE(topk != nullptr && ag != nullptr);
     const long long R = pint(topk, "R");
     CHECK(R >= 2);
@@ -15484,10 +15486,10 @@ struct ArchCases {
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x954951f918a6e97cull);
+            qwen4exp_fp8::step, 3, {}, 0xa0c9eb8e716077c4ull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, { "ar_hc_write" }, 0xa0348bae0667b8e1ull);
+            nullptr, 3, { "ar_hc_write" }, 0x1fdf929e7b6a476dull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -15499,7 +15501,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x954951f918a6e97cull);
+            qwen4exp_fp8::step, 3, {}, 0xa0c9eb8e716077c4ull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -17506,11 +17508,11 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0xe821b4eb8f11bf4full, 0xf82671c90eebeaa0ull },
-        { "qwen4exp_fp8", 2, 0, 0xd33c4716b4e66579ull, 0x2eb67fcc4952049dull },
-        { "qwen4exp_fp8", 2, 1, 0x869d2933d359cd12ull, 0x60bdc7ce8738b29bull },
-        { "qwen4exp_fp8", 4, 0, 0xc95d2a19444d00efull, 0xbf0a79a2efce2af9ull },
-        { "qwen4exp_fp8", 4, 3, 0xbe2aaa5bda9a7945ull, 0xd6548131665ff679ull },
+        { "qwen4exp_fp8", 1, 0, 0x4481dc5ceebaf8e7ull, 0x50b274bda6764cfeull },
+        { "qwen4exp_fp8", 2, 0, 0x8bcec610c6225378ull, 0x9a5496c753d6fd0dull },
+        { "qwen4exp_fp8", 2, 1, 0x3ebc39cb721659ebull, 0xd22d23238073b073ull },
+        { "qwen4exp_fp8", 4, 0, 0xe9084616b7841362ull, 0xcde96e592a974ebbull },
+        { "qwen4exp_fp8", 4, 3, 0xcd3dabcd6f2b3bdcull, 0xd45e3d307ab27eefull },
         { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0xa7ec3cf6252cd441ull },
         { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0xdd5d65ef158c4136ull },
         { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x2b5989b2a6dbc7dfull },
@@ -17796,7 +17798,7 @@ TEST(flashnext_span_pass_step_takes_a_spanned_step_in_one_routed_pass) {
                     if (!o) continue;
                     if (o->op == "router_topk" || o->op == "router_topk_scatter") {
                         ++r.routers;
-                        r.wide_routers += i.n > 2048;
+                        r.wide_routers += i.n > (2048 / world);
                     }
                     if (o->op == "hc_read") r.wide_reads += i.n > 2048;
                     if (o->op == "qsa_score") r.wide_score += i.n > 2048;

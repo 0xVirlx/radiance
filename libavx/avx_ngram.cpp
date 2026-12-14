@@ -682,12 +682,226 @@ int ring_errno() {
 /* Rows read from table files by this process, every thread together (avx_ngram_reads). */
 std::atomic<uint64_t> g_rows_read{0};
 
+/* Streaming io_uring reader for prefill gathers: keeps `depth` reads in flight (min_complete = 16)
+ * and publishes each row into the RowCache (or decodes unslotted rows directly into `out`) as CQEs
+ * land, instead of draining full 4096-entry batches to zero between submits. */
+int stream_read_and_publish_one(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
+                                const SpanRead* reads, size_t total, long long n, long long ne,
+                                avx::RowDecode decode, const avx::DecodeTab* lut, uint16_t* out,
+                                long long x_ld, size_t depth) {
+    if (total == 0) return RAD_OK;
+    const long long A      = tf.align;
+    const long long stride = ((n + A - 1) / A + 1) * A;
+    if (depth > rr.entries) depth = rr.entries;
+    if (depth > 0xffff) depth = 0xffff;
+    static thread_local std::vector<uint32_t> freebuf;
+    static thread_local std::vector<uint8_t>  landed;
+    landed.assign(total, 0);
+    uint8_t* bounce = g.bounce_for(depth * (size_t)stride, (size_t)A);
+    int status = bounce ? RAD_OK : RAD_E_NOMEM;
+    freebuf.clear();
+    if (status != RAD_OK) {
+        for (size_t i = 0; i < total; ++i)
+            if (reads[i].slot >= 0)
+                rc.word[reads[i].slot].store(RowCache::EMPTY, std::memory_order_release);
+        rc.notify_published();
+        return status;
+    }
+    freebuf.reserve(depth);
+    for (size_t d = 0; d < depth; ++d) freebuf.push_back((uint32_t)(depth - 1 - d));
+    size_t next = 0, inflight = 0, since_notify = 0;
+    unsigned pending = 0;
+    while (status == RAD_OK && (next < total || inflight)) {
+        unsigned tail = __atomic_load_n(rr.sq_tail, __ATOMIC_RELAXED);
+        unsigned add = 0;
+        while (next < total && !freebuf.empty()) {
+            const uint32_t buf = freebuf.back();
+            freebuf.pop_back();
+            const SpanRead& r = reads[next];
+            const long long a = (long long)r.key & ~(A - 1);
+            const long long e = ((long long)r.key + n + A - 1) & ~(A - 1);
+            const unsigned idx = tail & *rr.sq_mask;
+            io_uring_sqe* s = &rr.sqes[idx];
+            std::memset(s, 0, sizeof *s);
+            s->opcode    = IORING_OP_READ;
+            s->fd        = tf.fd;
+            s->off       = (uint64_t)a;
+            s->addr      = (uint64_t)(uintptr_t)(bounce + (size_t)buf * (size_t)stride);
+            s->len       = (unsigned)(e - a);
+            s->user_data = ((uint64_t)next << 16) | buf;
+            rr.sq_array[idx] = idx;
+            ++tail; ++add; ++next; ++inflight;
+        }
+        if (add) __atomic_store_n(rr.sq_tail, tail, __ATOMIC_RELEASE);
+        pending += add;
+        if (!inflight) continue;
+        const unsigned min_c = inflight < 16 ? (unsigned)inflight : 16u;
+        const long rc_ = syscall(__NR_io_uring_enter, rr.fd, pending, min_c, IORING_ENTER_GETEVENTS,
+                                 nullptr, (size_t)0);
+        if (rc_ < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
+            status = RAD_E_IO;
+            break;
+        }
+        if (rc_ > 0) pending -= (unsigned)rc_ < pending ? (unsigned)rc_ : pending;
+        unsigned h = __atomic_load_n(rr.cq_head, __ATOMIC_RELAXED);
+        const unsigned tl = __atomic_load_n(rr.cq_tail, __ATOMIC_ACQUIRE);
+        unsigned got = 0;
+        for (; h != tl; ++h) {
+            const io_uring_cqe& c = rr.cqes[h & *rr.cq_mask];
+            const size_t   i   = (size_t)(c.user_data >> 16);
+            const uint32_t buf = (uint32_t)(c.user_data & 0xffff);
+            --inflight;
+            freebuf.push_back(buf);
+            const SpanRead& r = reads[i];
+            const long long a = (long long)r.key & ~(A - 1);
+            const long long e = ((long long)r.key + n + A - 1) & ~(A - 1);
+            if (c.res < 0 || (long long)c.res != e - a) { status = RAD_E_IO; continue; }
+            const uint8_t* row =
+                bounce + (size_t)buf * (size_t)stride + (r.key & (uint64_t)(A - 1));
+            if (r.slot >= 0) {
+                std::memcpy(rc.data + (size_t)r.slot * (size_t)n, row, (size_t)n);
+                rc.ref[r.slot].store(1, std::memory_order_relaxed);
+                rc.word[r.slot].store(RowCache::ready(r.key), std::memory_order_release);
+            } else {
+                const uint8_t* sp = row;
+                uint16_t*      dp = out + r.m * x_ld;
+                int64_t        dm = r.m;
+                decode(&sp, &dp, &dm, 1, ne, lut);
+            }
+            landed[i] = 1;
+            ++got;
+        }
+        __atomic_store_n(rr.cq_head, h, __ATOMIC_RELEASE);
+        if (got) {
+            g_rows_read.fetch_add(got, std::memory_order_relaxed);
+            since_notify += got;
+            if (since_notify >= 512) {
+                since_notify = 0;
+                rc.notify_published();
+            }
+        }
+    }
+    if (since_notify > 0) rc.notify_published();
+    while (inflight) {
+        const unsigned min_c = inflight < 16 ? (unsigned)inflight : 16u;
+        const long rc_ = syscall(__NR_io_uring_enter, rr.fd, pending, min_c, IORING_ENTER_GETEVENTS,
+                                 nullptr, (size_t)0);
+        if (rc_ < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) break;
+        if (rc_ > 0) pending -= (unsigned)rc_ < pending ? (unsigned)rc_ : pending;
+        unsigned h = __atomic_load_n(rr.cq_head, __ATOMIC_RELAXED);
+        const unsigned tl = __atomic_load_n(rr.cq_tail, __ATOMIC_ACQUIRE);
+        for (; h != tl; ++h) --inflight;
+        __atomic_store_n(rr.cq_head, h, __ATOMIC_RELEASE);
+    }
+    if (status != RAD_OK) {
+        for (size_t i = 0; i < total; ++i)
+            if (!landed[i] && reads[i].slot >= 0)
+                rc.word[reads[i].slot].store(RowCache::EMPTY, std::memory_order_release);
+        rc.notify_published();
+    }
+    return status;
+}
+
+/* Non-blocking 4-worker helper pool so TP4 prefill gathers drive 8 parallel io_uring rings (4 rank
+ * threads + 4 helpers) without ever blocking or deadlocking if all helpers are busy. */
+struct PrefillIoPool {
+    static constexpr int kWorkers = 4;
+    struct Completion {
+        std::mutex              mu;
+        std::condition_variable cv;
+        bool                    done = false;
+        int                     rc   = RAD_OK;
+    };
+    struct Work {
+        const TableFile*      tf     = nullptr;
+        RowCache*             rc     = nullptr;
+        const SpanRead*       reads  = nullptr;
+        size_t                total  = 0;
+        long long             n      = 0;
+        long long             ne     = 0;
+        avx::RowDecode        decode = nullptr;
+        const avx::DecodeTab* lut    = nullptr;
+        uint16_t*             out    = nullptr;
+        long long             x_ld   = 0;
+        Completion*           comp   = nullptr;
+    };
+    std::mutex              mu;
+    std::condition_variable cv;
+    std::deque<Work>        q;
+    int                     idle = 0;
+
+    PrefillIoPool() {
+        for (int t = 0; t < kWorkers; ++t) std::thread([this] { run(); }).detach();
+    }
+
+    bool try_submit(const Work& w) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (idle <= 0) return false;
+        --idle;
+        q.push_back(w);
+        cv.notify_one();
+        return true;
+    }
+
+    void run() {
+        Gather&   g  = gather_state();
+        ReadRing* rr = read_ring(nullptr);
+        if (!rr) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            ++idle;
+        }
+        for (;;) {
+            Work w;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return !q.empty(); });
+                w = q.front();
+                q.pop_front();
+            }
+            const int rs = stream_read_and_publish_one(*w.tf, *w.rc, *rr, g, w.reads, w.total,
+                                                       w.n, w.ne, w.decode, w.lut, w.out,
+                                                       w.x_ld, 128);
+            {
+                std::lock_guard<std::mutex> clk(w.comp->mu);
+                w.comp->rc   = rs;
+                w.comp->done = true;
+                w.comp->cv.notify_one();
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            ++idle;
+        }
+    }
+};
+
+inline PrefillIoPool& prefill_io_pool() {
+    static PrefillIoPool* const p = new PrefillIoPool();
+    return *p;
+}
+
 /* Reads `reads[0, total)` through the ring in batches: rows with a slot are copied into the cache
  * and published READY; rows without one are decoded directly into their output rows. On a failed
  * read, every unpublished claim is released (word back to EMPTY) so no thread waits on it. */
 int read_and_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
                      const SpanRead* reads, size_t total, long long n, long long ne,
                      avx::RowDecode decode, const avx::DecodeTab* lut, uint16_t* out, long long x_ld) {
+    if (total >= 1024 && !ring_sync_mode()) {
+        const size_t half = total / 2;
+        PrefillIoPool::Completion comp;
+        PrefillIoPool::Work w{&tf, &rc, reads + half, total - half, n, ne, decode, lut, out, x_ld,
+                              &comp};
+        if (prefill_io_pool().try_submit(w)) {
+            const int rc_lo = stream_read_and_publish_one(tf, rc, rr, g, reads, half, n, ne, decode,
+                                                          lut, out, x_ld, 128);
+            {
+                std::unique_lock<std::mutex> clk(comp.mu);
+                comp.cv.wait(clk, [&] { return comp.done; });
+            }
+            return rc_lo != RAD_OK ? rc_lo : comp.rc;
+        }
+        return stream_read_and_publish_one(tf, rc, rr, g, reads, total, n, ne, decode, lut, out,
+                                           x_ld, 128);
+    }
     const long long A      = tf.align;
     const long long stride = ((n + A - 1) / A + 1) * A;
     for (size_t b = 0; b < total;) {
@@ -740,10 +954,13 @@ constexpr long long kOnDemandMaxRows = 4096;
  * cycle. */
 std::atomic<int> g_urgent_reads{0};
 
-/* The read-ahead reader thread's owner tag (0 before it starts): a decode gather reads a row that
- * thread holds directly instead of waiting on it, so the g_urgent_reads pause cannot close a
- * cycle. */
-std::atomic<uint64_t> g_reader_tag{0};
+/* Which owner tags (1..255) belong to the read-ahead reader threads: a decode gather reads a row
+ * those threads hold directly instead of waiting on it, so the g_urgent_reads pause cannot close
+ * a cycle. */
+std::atomic<uint8_t> g_is_reader[256]{};
+inline bool is_reader_owner(uint64_t owner) {
+    return g_is_reader[owner & 255].load(std::memory_order_acquire) != 0;
+}
 
 struct UrgentReads {
     UrgentReads() { g_urgent_reads.fetch_add(1, std::memory_order_acq_rel); }
@@ -779,13 +996,10 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
         g.dm.push_back(m);
         g.dw.push_back(RowCache::ready(key));
     };
-    /* Reload g_reader_tag dynamically: AheadReader::run() may publish its tag after this call
-     * began, and a cached 0 would treat the reader thread's LOADING slots as wait targets. */
     auto theirs_waits = [&](int64_t s) {
         if (s < 0) return false;
-        const uint64_t reader = g_reader_tag.load(std::memory_order_acquire);
-        const uint64_t owner  = (rc.word[s].load(std::memory_order_acquire) >> 2) & 255;
-        return reader == 0 || owner != reader;
+        const uint64_t owner = (rc.word[s].load(std::memory_order_acquire) >> 2) & 255;
+        return !is_reader_owner(owner);
     };
     /* Finds or claims row m: READY decodes from the cache, a row another rank thread is reading is
      * waited for below instead of read a second time (both ranks gather the same rows, so reading
@@ -859,7 +1073,6 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
      * the cache; one released, owned by the reader thread, or taken over is read directly below. */
     while (!g.waits.empty()) {
         const uint32_t e = rc.published.load(std::memory_order_acquire);
-        const uint64_t reader = g_reader_tag.load(std::memory_order_acquire);
         size_t keep = 0;
         for (long long m : g.waits) {
             const uint64_t key = key_of(m);
@@ -872,8 +1085,7 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
                 continue;
             }
             const uint64_t owner = (x >> 2) & 255;
-            if ((x & 3) == RowCache::LOADING && (x >> 10) == key &&
-                (reader == 0 || owner != reader)) {
+            if ((x & 3) == RowCache::LOADING && (x >> 10) == key && !is_reader_owner(owner)) {
                 g.waits[keep++] = m;
                 continue;
             }
@@ -912,12 +1124,12 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
     const uint64_t me = owner_tag();
     if (!me) return RAD_E_UNSUPPORTED;
     /* `n` is a row's bytes (cache and file offsets); `ne` its elements (decode and padding). */
+    (void)first;
     const long long M = q.M, n = q.row_bytes, ne = q.n_embd, x_ld = q.x_ld;
     const long long base = tf.off + (long long)(q.tab - tf.lo);
     auto row_of = [&](long long m) { return (long long)q.ids[m] - q.voff; };
     auto pad    = [&](long long id) { return id < 0 || id >= q.n_vocab; };
     auto key_of = [&](long long m) { return (uint64_t)(base + row_of(m) * n); };
-    auto at     = [&](long long j) { return first + j < M ? first + j : first + j - M; };
 
     g.slot.resize((size_t)M);
     g.kind.resize((size_t)M);
@@ -925,26 +1137,45 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
     g.waits.clear();
     g.again.clear();
 
-    for (long long j = 0; j < M; ++j) {
-        if (j + kPrefetchRows < M) {
-            const long long mp = at(j + kPrefetchRows);
-            if (!pad(row_of(mp))) __builtin_prefetch(rc.set_line(key_of(mp)));
-        }
-        const long long m = at(j);
-        if (pad(row_of(m))) { g.kind[m] = Gather::PAD; continue; }
-        const uint64_t key = key_of(m);
-        int64_t s = -1;
-        const RowCache::Found f = rc.find_or_claim(key, me, &s);
-        g.slot[m] = s;
-        g.kind[m] = (uint8_t)f;
-        if (f == RowCache::CLAIMED)     g.reads.push_back({m, key, s});
-        else if (f == RowCache::NONE) { g.reads.push_back({m, key, -1}); g.kind[m] = Gather::DONE; }
-        else if (f == RowCache::THEIRS) g.waits.push_back(m);
-    }
+    const long long ws   = q.world_size > 1 ? q.world_size : 1;
+    const long long rank = (q.rank >= 0 && q.rank < ws) ? q.rank : 0;
+    const long long my_lo = ws > 1 ? (M * rank / ws) : 0;
+    const long long my_hi = ws > 1 ? (M * (rank + 1) / ws) : M;
 
-    int rs = read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne, decode, lut,
-                              q.out, x_ld);
-    if (rs != RAD_OK) return rs;
+    auto claim_range = [&](long long lo, long long hi) {
+        for (long long m = lo; m < hi; ++m) {
+            if (m + kPrefetchRows < hi) {
+                if (!pad(row_of(m + kPrefetchRows)))
+                    __builtin_prefetch(rc.set_line(key_of(m + kPrefetchRows)));
+            }
+            if (pad(row_of(m))) { g.kind[m] = Gather::PAD; continue; }
+            const uint64_t key = key_of(m);
+            int64_t s = -1;
+            const RowCache::Found f = rc.find_or_claim(key, me, &s);
+            g.slot[m] = s;
+            g.kind[m] = (uint8_t)f;
+            if (f == RowCache::CLAIMED)     g.reads.push_back({m, key, s});
+            else if (f == RowCache::NONE) { g.reads.push_back({m, key, -1}); g.kind[m] = Gather::DONE; }
+            else if (f == RowCache::THEIRS) g.waits.push_back(m);
+        }
+    };
+
+    claim_range(my_lo, my_hi);
+    if (!g.reads.empty()) {
+        const int rs = read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne,
+                                        decode, lut, q.out, x_ld);
+        if (rs != RAD_OK) return rs;
+    }
+    if (ws > 1) {
+        g.reads.clear();
+        claim_range(0, my_lo);
+        claim_range(my_hi, M);
+        if (!g.reads.empty()) {
+            const int rs = read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne,
+                                            decode, lut, q.out, x_ld);
+            if (rs != RAD_OK) return rs;
+        }
+    }
 
     /* Wait for rows other threads claimed to turn READY. `published` is read before the words, so
      * a batch landing after the scan makes the wait return at once. Released claims (failed reads)
@@ -1083,12 +1314,17 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
         return status;
     }
     for (size_t d = 0; d < depth; ++d) freebuf.push_back((uint32_t)(depth - 1 - d));
-    size_t next = 0, inflight = 0;
+    size_t next = 0, inflight = 0, since_notify = 0;
     unsigned pending = 0;                       /* queued in the SQ, not yet submitted */
     while (status == RAD_OK && (next < total || inflight)) {
-        if (inflight == 0 && pending == 0)
+        if (inflight == 0 && pending == 0) {
+            if (since_notify > 0 && g_urgent_reads.load(std::memory_order_acquire) > 0) {
+                since_notify = 0;
+                rc.notify_published();
+            }
             for (int u; (u = g_urgent_reads.load(std::memory_order_acquire)) > 0;)
                 g_urgent_reads.wait(u, std::memory_order_acquire);
+        }
         const bool may_start = g_urgent_reads.load(std::memory_order_acquire) == 0;
         unsigned tail = __atomic_load_n(rr.sq_tail, __ATOMIC_RELAXED);
         unsigned add = 0;
@@ -1113,7 +1349,8 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
         if (add) __atomic_store_n(rr.sq_tail, tail, __ATOMIC_RELEASE);
         pending += add;
         if (!inflight) continue;
-        const long rc_ = syscall(__NR_io_uring_enter, rr.fd, pending, 1u, IORING_ENTER_GETEVENTS,
+        const unsigned min_c = inflight < 16 ? (unsigned)inflight : 16u;
+        const long rc_ = syscall(__NR_io_uring_enter, rr.fd, pending, min_c, IORING_ENTER_GETEVENTS,
                                  nullptr, (size_t)0);
         if (rc_ < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
             status = RAD_E_IO;
@@ -1144,12 +1381,18 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
         __atomic_store_n(rr.cq_head, h, __ATOMIC_RELEASE);
         if (got) {
             g_rows_read.fetch_add(got, std::memory_order_relaxed);
-            rc.notify_published();
+            since_notify += got;
+            if (since_notify >= 512) {
+                since_notify = 0;
+                rc.notify_published();
+            }
         }
     }
+    if (since_notify > 0) rc.notify_published();
     /* After an error, drain what is still in flight so the ring is clean for the next job. */
     while (inflight) {
-        const long rc_ = syscall(__NR_io_uring_enter, rr.fd, pending, 1u, IORING_ENTER_GETEVENTS,
+        const unsigned min_c = inflight < 16 ? (unsigned)inflight : 16u;
+        const long rc_ = syscall(__NR_io_uring_enter, rr.fd, pending, min_c, IORING_ENTER_GETEVENTS,
                                  nullptr, (size_t)0);
         if (rc_ < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) break;
         if (rc_ > 0) pending -= (unsigned)rc_ < pending ? (unsigned)rc_ : pending;
@@ -1194,7 +1437,7 @@ struct AheadReader {
     std::deque<AheadJob>    urgent;   /* keys a full set refused, tried once more first */
     std::deque<AheadJob>    q;        /* the read-ahead queue: future chunks, in order */
     std::vector<std::unique_ptr<AheadStream>> streams;
-    bool                    running = false;
+    int                     active = 0;
 
     /* Called with `mu` held. */
     AheadStream* stream(const RowCache* rc, long long base) {
@@ -1217,17 +1460,19 @@ struct AheadReader {
         Gather&        g  = gather_state();
         ReadRing*      rr = read_ring(nullptr);
         const uint64_t me = owner_tag();
-        g_reader_tag.store(me, std::memory_order_release);
+        if (me) g_is_reader[me & 255].store(1, std::memory_order_release);
+        bool took = false;
         for (;;) {
             AheadJob j;
             {
                 std::unique_lock<std::mutex> lk(mu);
-                running = false;
-                if (urgent.empty() && q.empty()) idle.notify_all();
+                if (took) --active;
+                if (active == 0 && urgent.empty() && q.empty()) idle.notify_all();
                 cv.wait(lk, [&] { return !urgent.empty() || !q.empty(); });
                 if (!urgent.empty()) { j = std::move(urgent.front()); urgent.pop_front(); }
                 else                 { j = std::move(q.front());      q.pop_front(); }
-                running = true;
+                ++active;
+                took = true;
             }
             if (!rr || !me) continue;
             g.reads.clear();
@@ -1251,7 +1496,7 @@ struct AheadReader {
                 r.tf = j.tf; r.rc = j.rc; r.n = j.n; r.keys = std::move(retry); r.retry = true;
                 r.stream = j.stream;
                 urgent.push_front(std::move(r));
-                cv.notify_one();
+                cv.notify_all();
             }
         }
     }
@@ -1263,7 +1508,7 @@ std::atomic<AheadReader*> g_reader{nullptr};
 AheadReader* ahead_reader() {
     static AheadReader* const r = [] {
         AheadReader* a = new AheadReader();
-        std::thread([a] { a->run(); }).detach();
+        for (int t = 0; t < 2; ++t) std::thread([a] { a->run(); }).detach();
         g_reader.store(a, std::memory_order_release);
         return a;
     }();
@@ -1320,7 +1565,7 @@ void read_ahead(const TableFile& tf, RowCache& rc, const avx::RowGather& q) {
         }
     }
     if (!j.keys.empty()) r->q.push_back(std::move(j));
-    r->cv.notify_one();
+    r->cv.notify_all();
 }
 
 #else   /* not Linux: no file reads; a table is read as memory */
@@ -1339,7 +1584,7 @@ extern "C" uint64_t avx_ngram_reads(void) {
 #if defined(__linux__)
     if (AheadReader* r = g_reader.load(std::memory_order_acquire)) {
         std::unique_lock<std::mutex> lk(r->mu);
-        r->idle.wait(lk, [&] { return !r->running && r->q.empty() && r->urgent.empty(); });
+        r->idle.wait(lk, [&] { return r->active == 0 && r->q.empty() && r->urgent.empty(); });
     }
     return g_rows_read.load(std::memory_order_relaxed);
 #else
@@ -1483,6 +1728,8 @@ extern "C" int avx_init_ngram(const RadParam* p, int n_p, int rank, int world_si
                          "%s The table reads fall back to synchronous pread: the model starts and "
                          "serves, the n-gram reads are slower.\n", ring_refusal(e).c_str());
         });
+    } else {
+        (void)prefill_io_pool();
     }
 #else
     (void)p;

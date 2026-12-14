@@ -2172,7 +2172,7 @@ int Engine::step_loop() {
          * commit. The card runs straight on while the host waits, commits and stages.
          * Skipped while another TP>=2 engine shares our cards so the GPUs drain before releasing
          * tp_lock. */
-        if (!tp_shared) {
+        if (!tp_shared && !(so.early && b->n_tok > 64)) {
             st = issue_ahead(&ahead);
             if (st < 0) return fail_loop(st);
         }

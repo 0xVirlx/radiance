@@ -1076,6 +1076,7 @@ int     r2d_rad_token_map             (const RadArgs*, RadStream);
 int     r2d_rad_ds41_rope_rows        (const RadArgs*, RadStream);
 int     r2d_shape_token_map           (const RadParam*, int, int, RadOpdDesc*);
 int     r2d_shape_rope_rows           (const RadParam*, int, int, RadOpdDesc*);
+int     r2d_rad_ngram_ids             (const RadArgs*, RadStream);
 }  /* extern "C" */
 
 #endif /* RAD_R2D_PLUGIN_H */

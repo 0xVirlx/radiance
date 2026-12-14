@@ -1981,7 +1981,7 @@ static const RadTunable tArQ84[] = {
  * all-reduce pinned, 4 blocks beat 8 by about 1.6 % at 18K-64K tokens, and 8 beat 16 and 24. */
 static const int64_t kArNblocksLane4[] = { 0, 4, 8, 16, 24 };
 static const RadTunable tArTs4Lane[] = {
-  { "nblocks",  kArNblocksLane4, NELEM(kArNblocksLane4), 4, "blocks in the grid. 0 = scale with the message and clamp" },
+  { "nblocks",  kArNblocksLane4, NELEM(kArNblocksLane4), 8, "blocks in the grid. 0 = scale with the message and clamp" },
   { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "threads per block" },
   { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_waitcnt_vscnt, 1 = vmcnt" },
   { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
@@ -2044,6 +2044,7 @@ static const RadTunable tRmsQ8[] = {
  * cSampleChain). n_cand is bounded because the top-k's bitonic sort runs in LDS over a
  * power-of-two padding. */
 static const RadConstraint cBf16Row[]   = { C_IN("dtype", "bf16") };
+static const RadConstraint cNgramIds[]  = { C_GE("ngram", 2), C_LE("ngram", 8), C_GE("heads", 1) };
 static const RadConstraint cSoftmax2[] = { C_IN("dtype", "f32"), C_EQ("n", 2) };
 static const RadConstraint cF32Row[]    = { C_IN("dtype", "f32") };
 /* bf16 rows over the byte copy, which moves four bytes a thread: an even width. */
@@ -2529,6 +2530,14 @@ static const RadKernelInfo kKernels[] = {
   ROW(cBf16Row), NOTUNE,
   nullptr, nullptr, r2d_rad_silu_mul, nullptr, nullptr, nullptr,
   r2d_shape_silu_mul },
+{ "ngram_ids_i32", "ngram_ids", "vocab",
+  "PLE's hashed n-gram row ids with LDS table cache, fast mod and coalesced stores",
+  "any heads and n-gram size up to 8; heads must divide into ngram-1 equal blocks",
+  "i32 tokens and state, i64 multipliers and per-head vocab sizes and offsets",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cNgramIds), NOTUNE,
+  nullptr, nullptr, r2d_rad_ngram_ids, nullptr, nullptr, nullptr,
+  nullptr },
 /* attn_paged_rel (Inkling 2's attention, r2d_attn_rel.hip): head_dim 128 at gqa 1, 2, 3, 4 and 8,
  * bf16 or int8 cache, any window (0 is full) and causal or not. One entry per cache form picks the
  * kernel per launch: the WMMA prefill, the packed WMMA verify, the split-KV decode, or the generic
@@ -7190,7 +7199,7 @@ extern "C" int rad_kernel_chain(int i) {
         "moe_gemm_bf16", "silu_mul_bf16",
         /* the pass's single launches at decode heights: the connection's entry, the rotary table,
          * the n-gram block's gate and sum */
-        "hc_enter_bf16", "rope_table_f32",
+        "hc_enter_bf16", "rope_table_f32", "ngram_ids_i32",
         "add_bf16", "mul_bf16",
         /* Gemma 3's decode layer: the GELU product, the bf16 cache's store, and its decode
          * attention and merge at two query heads a KV head */

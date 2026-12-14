@@ -36,6 +36,23 @@ __device__ float gather_weight(const void* ew, size_t i) {
     if constexpr (F32) return ((const float*)ew)[i];
     else return bf16_to_f32(((const uint16_t*)ew)[i]);
 }
+template <bool F32>
+__device__ __forceinline__ void accum_bf16x8(float acc[8], float wj, uint4 ev) {
+    const uint32_t ew32[4] = { ev.x, ev.y, ev.z, ev.w };
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const float a0 = bf16_to_f32((uint16_t)ew32[e]);
+        const float a1 = bf16_to_f32((uint16_t)(ew32[e] >> 16));
+        if constexpr (F32) {
+            acc[2 * e + 0] = fmaf(wj, a0, acc[2 * e + 0]);
+            acc[2 * e + 1] = fmaf(wj, a1, acc[2 * e + 1]);
+        } else {
+            acc[2 * e + 0] += wj * a0;
+            acc[2 * e + 1] += wj * a1;
+        }
+    }
+}
+
 template <uint32_t NTHR, bool F32 = false, bool VEC8 = false>
 __device__ __forceinline__ void gather_kernel_body(
     const uint16_t* __restrict__ ye, const void* __restrict__ ew,
@@ -78,23 +95,35 @@ __device__ __forceinline__ void gather_kernel_body(
     if constexpr (VEC8) {
         for (uint32_t c = (blockIdx.y * NTHR + threadIdx.x) * 8u; c < n; c += NTHR * gridDim.y * 8u) {
             float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
-            for (uint32_t j = 0; j < top_k; ++j) {
-                const int32_t i = cached ? s_i[j] : inv[t * top_k + j];
-                if (i < 0) continue;
-                const float wj = cached ? s_w[j] : gather_weight<F32>(ew, (size_t)t * ew_ld + j);
-                const uint4 ev = *(const uint4*)(ye + (size_t)i * ye_ld + c);
-                const uint32_t ew32[4] = { ev.x, ev.y, ev.z, ev.w };
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const float a0 = bf16_to_f32((uint16_t)ew32[e]);
-                    const float a1 = bf16_to_f32((uint16_t)(ew32[e] >> 16));
-                    if constexpr (F32) {
-                        acc[2 * e + 0] = fmaf(wj, a0, acc[2 * e + 0]);
-                        acc[2 * e + 1] = fmaf(wj, a1, acc[2 * e + 1]);
-                    } else {
-                        acc[2 * e + 0] += wj * a0;
-                        acc[2 * e + 1] += wj * a1;
+            if (cached && top_k > 0) {
+                uint32_t j = 0;
+                while (j < top_k && s_i[j] < 0) ++j;
+                if (j < top_k) {
+                    uint4 ev_cur = *(const uint4*)(ye + (size_t)s_i[j] * ye_ld + c);
+                    float w_cur = s_w[j];
+                    for (;;) {
+                        uint32_t jn = j + 1;
+                        while (jn < top_k && s_i[jn] < 0) ++jn;
+                        if (jn < top_k) {
+                            const uint4 ev_next = *(const uint4*)(ye + (size_t)s_i[jn] * ye_ld + c);
+                            const float w_next = s_w[jn];
+                            accum_bf16x8<F32>(acc, w_cur, ev_cur);
+                            ev_cur = ev_next;
+                            w_cur = w_next;
+                            j = jn;
+                        } else {
+                            accum_bf16x8<F32>(acc, w_cur, ev_cur);
+                            break;
+                        }
                     }
+                }
+            } else {
+                for (uint32_t j = 0; j < top_k; ++j) {
+                    const int32_t i = cached ? s_i[j] : inv[t * top_k + j];
+                    if (i < 0) continue;
+                    const float wj = cached ? s_w[j] : gather_weight<F32>(ew, (size_t)t * ew_ld + j);
+                    const uint4 ev = *(const uint4*)(ye + (size_t)i * ye_ld + c);
+                    accum_bf16x8<F32>(acc, wj, ev);
                 }
             }
             if (!sh) {

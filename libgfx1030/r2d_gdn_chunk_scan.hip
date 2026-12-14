@@ -618,16 +618,27 @@ void gdn_chunk_h_kernel(
     {
       float vp0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
       float vp1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+      uint4 a0_next = (t0 < nval && 0 <= t0)
+          ? *(const uint4*)(Amat + (size_t)(c0 + t0) * ars + (size_t)hv * BT + 0)
+          : make_uint4(0u, 0u, 0u, 0u);
+      uint4 a1_next = (t1_s4 < nval && 0 <= t1_s4)
+          ? *(const uint4*)(Amat + (size_t)(c0 + t1_s4) * ars + (size_t)hv * BT + 0)
+          : make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll 1
       for (int jb = 0; jb < 8; ++jb) {
         const int j_base = jb * 8;
         if (j_base >= nval || j_base > t1_s4) break;
-        const uint4 a0 = (t0 < nval && j_base <= t0)
-            ? *(const uint4*)(Amat + (size_t)(c0 + t0) * ars + (size_t)hv * BT + j_base)
-            : make_uint4(0u, 0u, 0u, 0u);
-        const uint4 a1 = (t1_s4 < nval && j_base <= t1_s4)
-            ? *(const uint4*)(Amat + (size_t)(c0 + t1_s4) * ars + (size_t)hv * BT + j_base)
-            : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 a0 = a0_next;
+        const uint4 a1 = a1_next;
+        const int j_next = j_base + 8;
+        if (jb + 1 < 8 && j_next < nval && j_next <= t1_s4) {
+          a0_next = (t0 < nval && j_next <= t0)
+              ? *(const uint4*)(Amat + (size_t)(c0 + t0) * ars + (size_t)hv * BT + j_next)
+              : make_uint4(0u, 0u, 0u, 0u);
+          a1_next = (t1_s4 < nval && j_next <= t1_s4)
+              ? *(const uint4*)(Amat + (size_t)(c0 + t1_s4) * ars + (size_t)hv * BT + j_next)
+              : make_uint4(0u, 0u, 0u, 0u);
+        }
         uint32_t a0p[4] = { gdn_bf2_to_f16x2(a0.x), gdn_bf2_to_f16x2(a0.y),
                             gdn_bf2_to_f16x2(a0.z), gdn_bf2_to_f16x2(a0.w) };
         uint32_t a1p[4] = { gdn_bf2_to_f16x2(a1.x), gdn_bf2_to_f16x2(a1.y),
@@ -683,31 +694,42 @@ void gdn_chunk_h_kernel(
         st[vi][0] *= ec; st[vi][1] *= ec; st[vi][2] *= ec; st[vi][3] *= ec;
       }
 
-#pragma unroll 2
-      for (int tr0 = 0; tr0 < nval; tr0 += 2) {
-        const int tr1 = tr0 + 1;
-        const uint32_t gvp0 = *(const uint32_t*)&su.sGvp_h[sv_base + 0][tr0];
-        const uint32_t gvp1 = *(const uint32_t*)&su.sGvp_h[sv_base + 1][tr0];
-        const uint32_t gvp2 = *(const uint32_t*)&su.sGvp_h[sv_base + 2][tr0];
-        const uint32_t gvp3 = *(const uint32_t*)&su.sGvp_h[sv_base + 3][tr0];
-        const uint2 kv0 = *(const uint2*)&sK[tr0][(st_k4 ^ (tr0 & 7)) * 4 + st_dw2];
-        const uint2 kv1 = *(const uint2*)&sK[tr1][(st_k4 ^ (tr1 & 7)) * 4 + st_dw2];
-        const uint32_t kp0 = __builtin_amdgcn_perm(kv1.x, kv0.x, 0x05040100u);
-        const uint32_t kp1 = __builtin_amdgcn_perm(kv1.x, kv0.x, 0x07060302u);
-        const uint32_t kp2 = __builtin_amdgcn_perm(kv1.y, kv0.y, 0x05040100u);
-        const uint32_t kp3 = __builtin_amdgcn_perm(kv1.y, kv0.y, 0x07060302u);
+      for (int tr8 = 0; tr8 < nval; tr8 += 8) {
+        const uint4 gvp0_v = *(const uint4*)&su.sGvp_h[sv_base + 0][tr8];
+        const uint4 gvp1_v = *(const uint4*)&su.sGvp_h[sv_base + 1][tr8];
+        const uint4 gvp2_v = *(const uint4*)&su.sGvp_h[sv_base + 2][tr8];
+        const uint4 gvp3_v = *(const uint4*)&su.sGvp_h[sv_base + 3][tr8];
+        const uint32_t gvp0_a[4] = { gvp0_v.x, gvp0_v.y, gvp0_v.z, gvp0_v.w };
+        const uint32_t gvp1_a[4] = { gvp1_v.x, gvp1_v.y, gvp1_v.z, gvp1_v.w };
+        const uint32_t gvp2_a[4] = { gvp2_v.x, gvp2_v.y, gvp2_v.z, gvp2_v.w };
+        const uint32_t gvp3_a[4] = { gvp3_v.x, gvp3_v.y, gvp3_v.z, gvp3_v.w };
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          const int tr0 = tr8 + 2 * s;
+          const int tr1 = tr0 + 1;
+          const uint32_t gvp0 = gvp0_a[s];
+          const uint32_t gvp1 = gvp1_a[s];
+          const uint32_t gvp2 = gvp2_a[s];
+          const uint32_t gvp3 = gvp3_a[s];
+          const uint2 kv0 = *(const uint2*)&sK[tr0][(st_k4 ^ (tr0 & 7)) * 4 + st_dw2];
+          const uint2 kv1 = *(const uint2*)&sK[tr1][(st_k4 ^ (tr1 & 7)) * 4 + st_dw2];
+          const uint32_t kp0 = __builtin_amdgcn_perm(kv1.x, kv0.x, 0x05040100u);
+          const uint32_t kp1 = __builtin_amdgcn_perm(kv1.x, kv0.x, 0x07060302u);
+          const uint32_t kp2 = __builtin_amdgcn_perm(kv1.y, kv0.y, 0x05040100u);
+          const uint32_t kp3 = __builtin_amdgcn_perm(kv1.y, kv0.y, 0x07060302u);
 
-        st[0][0] = gdn_fdot2(gvp0, kp0, st[0][0]); st[0][1] = gdn_fdot2(gvp0, kp1, st[0][1]);
-        st[0][2] = gdn_fdot2(gvp0, kp2, st[0][2]); st[0][3] = gdn_fdot2(gvp0, kp3, st[0][3]);
+          st[0][0] = gdn_fdot2(gvp0, kp0, st[0][0]); st[0][1] = gdn_fdot2(gvp0, kp1, st[0][1]);
+          st[0][2] = gdn_fdot2(gvp0, kp2, st[0][2]); st[0][3] = gdn_fdot2(gvp0, kp3, st[0][3]);
 
-        st[1][0] = gdn_fdot2(gvp1, kp0, st[1][0]); st[1][1] = gdn_fdot2(gvp1, kp1, st[1][1]);
-        st[1][2] = gdn_fdot2(gvp1, kp2, st[1][2]); st[1][3] = gdn_fdot2(gvp1, kp3, st[1][3]);
+          st[1][0] = gdn_fdot2(gvp1, kp0, st[1][0]); st[1][1] = gdn_fdot2(gvp1, kp1, st[1][1]);
+          st[1][2] = gdn_fdot2(gvp1, kp2, st[1][2]); st[1][3] = gdn_fdot2(gvp1, kp3, st[1][3]);
 
-        st[2][0] = gdn_fdot2(gvp2, kp0, st[2][0]); st[2][1] = gdn_fdot2(gvp2, kp1, st[2][1]);
-        st[2][2] = gdn_fdot2(gvp2, kp2, st[2][2]); st[2][3] = gdn_fdot2(gvp2, kp3, st[2][3]);
+          st[2][0] = gdn_fdot2(gvp2, kp0, st[2][0]); st[2][1] = gdn_fdot2(gvp2, kp1, st[2][1]);
+          st[2][2] = gdn_fdot2(gvp2, kp2, st[2][2]); st[2][3] = gdn_fdot2(gvp2, kp3, st[2][3]);
 
-        st[3][0] = gdn_fdot2(gvp3, kp0, st[3][0]); st[3][1] = gdn_fdot2(gvp3, kp1, st[3][1]);
-        st[3][2] = gdn_fdot2(gvp3, kp2, st[3][2]); st[3][3] = gdn_fdot2(gvp3, kp3, st[3][3]);
+          st[3][0] = gdn_fdot2(gvp3, kp0, st[3][0]); st[3][1] = gdn_fdot2(gvp3, kp1, st[3][1]);
+          st[3][2] = gdn_fdot2(gvp3, kp2, st[3][2]); st[3][3] = gdn_fdot2(gvp3, kp3, st[3][3]);
+        }
       }
     }
     if (ci + 1 < nchunk) lds_barrier();
