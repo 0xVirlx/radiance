@@ -16,9 +16,8 @@
 
 ## Upstream / Fork Diff Impact
 
-<!-- `opengfx1030/radiance` is an RDNA2 (`gfx1030`) fork; general changes outside `libgfx1030/` should be submitted upstream by the contributor at https://codeberg.org/StillDeadcode/radiance (not upstreamed by `opengfx1030`). -->
-- - [ ] Changes are confined to `libgfx1030/` (or docs/CI).
-- - [ ] Changes touch files outside `libgfx1030/` — I am aware this is outside `libgfx1030/` and that general changes should be opened by me as an upstream PR at `StillDeadcode/radiance` (not by `opengfx1030`).
+<!-- Does this PR modify files outside `libgfx1030/`? If so, explain why and note if it should also go upstream to `StillDeadcode/radiance`. -->
+- - [ ] Changes are confined to `libgfx1030/` (or docs/CI), **or** changes outside `libgfx1030/` are explained below:
 
 ## Local & CI Verification
 

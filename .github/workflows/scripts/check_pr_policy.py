@@ -21,13 +21,6 @@ TITLE_RE = re.compile(r"^[a-z0-9][a-z0-9_./-]*:\s+\S")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.M)
 CHECKED_BOX_RE = re.compile(r"^\s*(?:-\s+)*-\s*\[[xX]\]", re.M)
-CONFINED_LINE_RE = re.compile(r"^\s*(?:-\s+)*-\s*\[[ xX]\]\s*Changes are confined.*$", re.M | re.I)
-OUTSIDE_ACK_LINE_RE = re.compile(r"^\s*(?:-\s+)*-\s*\[[ xX]\]\s*Changes touch files outside.*$", re.M | re.I)
-OUTSIDE_ACK_CHECKED_RE = re.compile(r"^\s*(?:-\s+)*-\s*\[[xX]\]\s*Changes touch files outside.*$", re.M | re.I)
-LEGACY_COMBINED_CHECKED_RE = re.compile(
-    r"^\s*(?:-\s+)*-\s*\[[xX]\]\s*Changes are confined.*explained below.*$",
-    re.M | re.I,
-)
 PLACEHOLDER_RE = re.compile(r"^(n/?a|none|tbd|todo|-+|—)$", re.I)
 
 ALLOWED_WITHOUT_DIFF_NOTE = ("libgfx1030/", "docs/", ".github/")
@@ -159,20 +152,15 @@ def evaluate_pr(
         )
     else:
         raw_impact = sections["Upstream / Fork Diff Impact"]
-        acked = bool(
-            OUTSIDE_ACK_CHECKED_RE.search(raw_impact)
-            or LEGACY_COMBINED_CHECKED_RE.search(raw_impact)
-        )
         sample = ", ".join(f"`{f}`" for f in outside_files[:5])
         extra = f" (+{len(outside_files) - 5} more)" if len(outside_files) > 5 else ""
-        if not acked:
+        if not CHECKED_BOX_RE.search(raw_impact):
             results.append(
                 CheckResult(
                     "upstream_diff_impact",
                     False,
-                    f"PR modifies {len(outside_files)} file(s) outside libgfx1030/ ({sample}{extra}). "
-                    "Check the outside-libgfx1030/ acknowledgment box under `## Upstream / Fork Diff Impact` "
-                    "confirming you are aware and will open an upstream PR at https://codeberg.org/StillDeadcode/radiance (not opengfx1030).",
+                    f"PR modifies {len(outside_files)} file(s) outside libgfx1030/ ({sample}{extra}); "
+                    "check the acknowledgment box under `## Upstream / Fork Diff Impact`.",
                 )
             )
         else:
@@ -252,10 +240,6 @@ def main() -> int:
         print(f"[{tag}] {r.name}: {r.details}")
         if not r.passed:
             print(f"::error::{r.name}: {r.details}")
-        elif r.name == "upstream_diff_impact" and r.details.startswith("Acknowledged for "):
-            print(
-                "::notice::PR modifies files outside libgfx1030/; prefer opening general fixes/features upstream at https://codeberg.org/StillDeadcode/radiance."
-            )
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
     if summary_path:
