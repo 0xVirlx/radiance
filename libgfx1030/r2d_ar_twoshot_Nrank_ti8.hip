@@ -250,6 +250,24 @@ void r2d_ar_twoshot_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_
                            acq, pub, gate, gate_ctr);
 }
 
+void r2d_ar_twoshot_8rank_ti8(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                              long peer_scratch3, long peer_scratch4, long peer_scratch5,
+                              long peer_scratch6, long peer_flags0, long peer_flags1,
+                              long peer_flags2, long peer_flags3, long peer_flags4,
+                              long peer_flags5, long peer_flags6, long my_scratch,
+                              long my_flags, long seq_ctrs, long slot_stride_bytes, long inp,
+                              long out, long n_elem, long dtype, long rank, long stream,
+                              long nblocks, long nthreads, long drain, long acq, long pub) {
+  const long ps[7] = {peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3,
+                      peer_scratch4, peer_scratch5, peer_scratch6};
+  const long pf[7] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3,
+                      peer_flags4, peer_flags5, peer_flags6};
+  /* No link gate at eight ranks: the row answers 1, the engine releases by barrier. */
+  ar_twoshot_ti8_launch<8>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride_bytes, inp,
+                           out, n_elem, dtype, rank, stream, nblocks, nthreads, drain,
+                           acq, pub, 0L, 0L);
+}
+
 // ---- Split-kernel 4-rank coarse-scratch two-shot ti8 (gfx1030) ----
 // Separates phase 1 push, phase 1 barrier, local fold + phase 2 push, phase 2 barrier, and
 // assemble across distinct AQL kernel launches so GL2 write-combining coalesces remote PCIe BAR

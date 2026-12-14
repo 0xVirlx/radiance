@@ -655,8 +655,8 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_int("--tp", "N", "tensor-parallel ranks", &Config::tp, 1, INT32_MAX),
         opt_bin("--tp-wire", "MODE",
                 "cross-rank all-reduce payload: exact (default) or wht6, a\n"
-                "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"
-                "and 4, none at 8", &Config::tp_wire_exact, "wht6", "exact", "exact"),
+                "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3,\n"
+                "4, and 8 on gfx1030", &Config::tp_wire_exact, "wht6", "exact", "exact"),
         opt_int("--tp-wire-min-kb", "N", "smallest all-reduce, in KiB, the lossy wire is used for",
                 &Config::tp_wire_min_kb, 0, INT64_MAX / 1024),
         opt_custom("--shard-trunk", "MODE",

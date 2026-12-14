@@ -488,6 +488,14 @@ void r2d_ar_twoshot_4rank_ti8_coarse(long peer_scratch0, long peer_scratch1, lon
                                      long slot_stride_bytes, long inp, long out, long n_elem,
                                      long dtype, long rank, long stream, long nblocks,
                                      long nthreads, long gate, long gate_ctr);
+void r2d_ar_twoshot_8rank_ti8(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                              long peer_scratch3, long peer_scratch4, long peer_scratch5,
+                              long peer_scratch6, long peer_flags0, long peer_flags1,
+                              long peer_flags2, long peer_flags3, long peer_flags4,
+                              long peer_flags5, long peer_flags6, long my_scratch,
+                              long my_flags, long seq_ctrs, long slot_stride_bytes, long inp,
+                              long out, long n_elem, long dtype, long rank, long stream,
+                              long nblocks, long nthreads, long drain, long acq, long pub);
 void r2d_ar_ti8_dims(int* group, int* group_bytes);  // tiered-int8 wire only
 
 // ---- GEMM ----------------------------------------------------------------------------------

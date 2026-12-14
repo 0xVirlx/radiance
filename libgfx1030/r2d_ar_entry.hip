@@ -1216,13 +1216,12 @@ extern "C" int r2d_rad_ar_twoshot_8rank_exact(const RadArgs* a, RadStream s) {
     const long long asked = r2d_pgeti_or(a->p, a->n_p, "pieces", in->pieces);
     if (asked < 0 || asked > R2D_AR_TS_MAX_PIECES) return RAD_E_INVAL;
     const long long pieces = ar8_pieces_for(in, c.numel, asked);
-    /* Both for measuring a board (r2d_selftest --perfar8), never set by the engine: `timeline` a
-     * device buffer of nblocks * R2D_AR_TL_WORDS int64 stamps (halo.h), `form` a schedule other than
-     * lockstep (r2d_ar_shards.h). Lockstep is the serving form: on eight R9700 the ring form takes
-     * 2-6% less time for 8 and 16 MiB messages, but at TP8 the split form, which includes the ring
-     * order, moves neither prefill nor decode beyond run-to-run noise. */
+    // Large exact BF16 messages benefit from rotating the peer order on eight V620s.
+    // Keep explicit benchmark forms authoritative and small payloads in lockstep.
+    const auto serving_form = in->dtype == 0 && c.numel >= 524288
+        ? R2D_AR8_FORM_RING : R2D_AR8_FORM_LOCKSTEP;
     const long long timeline = r2d_pgeti_or(a->p, a->n_p, "timeline", 0);
-    const long long form = r2d_pgeti_or(a->p, a->n_p, "form", R2D_AR8_FORM_LOCKSTEP);
+    const long long form = r2d_pgeti_or(a->p, a->n_p, "form", serving_form);
     if (form < R2D_AR8_FORM_LOCKSTEP || form > R2D_AR8_FORM_SPLIT) return RAD_E_INVAL;
     R2D_TRY("ar_twoshot_8rank_exact",
         r2d_ar_twoshot_8rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
@@ -1331,6 +1330,46 @@ extern "C" int r2d_rad_ar_twoshot_4rank_ti8(const RadArgs* a, RadStream s) {
                                  (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
                                  c.pub, early, early ? in->gate_ctr : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
+}
+
+extern "C" int r2d_rad_ar_twoshot_8rank_ti8(const RadArgs* a, RadStream s) {
+    ArCall c;
+    int rc = ar_setup(a, &c, 1);
+    if (rc != RAD_OK) return rc;
+    if (c.in->world != 8) return RAD_E_SHAPE;
+    if (c.in->dtype == 2) return RAD_E_DTYPE;
+
+    int group = 0, group_bytes = 0;
+    r2d_ar_ti8_dims(&group, &group_bytes);
+    if (group <= 0) return RAD_E_DEVICE;
+    const long long floor_b = r2d_pgeti_or(a->p, a->n_p, "min_bytes", R2D_AR_WHT6_MIN_BYTES);
+    const long n_groups = c.numel / group;
+    if ((long long)c.numel * c.in->esize < floor_b || c.numel % group || n_groups < c.in->world) {
+        if (c.numel > 8192L /* R2D_AR_8RANK_ONESHOT_MAX_ELEMS */ &&
+            (c.numel * c.in->esize / 16) % 8 == 0 &&
+            c.numel <= R2D_AR_TWOSHOT_WIDE_MAX_ELEMS) {
+            return r2d_rad_ar_twoshot_8rank_exact(a, s);
+        }
+        return r2d_rad_ar_oneshot_8rank_exact(a, s);
+    }
+    const long sg = (n_groups + c.in->world - 1) / c.in->world;
+    const long wire = (sg * group_bytes + 15) / 16 * 16;
+    if (2 * wire > c.in->slot_bytes) return RAD_E_SCRATCH;
+    if (c.nthreads % 32) return RAD_E_INVAL;
+
+    const ArInst* in = c.in;
+    R2D_TRY("ar_twoshot_8rank_ti8",
+        r2d_ar_twoshot_8rank_ti8(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                 in->peer_scratch[3], in->peer_scratch[4], in->peer_scratch[5],
+                                 in->peer_scratch[6],
+                                 in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                 in->peer_flags[3], in->peer_flags[4], in->peer_flags[5],
+                                 in->peer_flags[6],
+                                 in->my_scratch, in->my_flags, in->my_seq, in->slot_bytes,
+                                 c.inp, c.out, c.numel, in->dtype, in->rank,
+                                 (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+                                 c.pub));
+    return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ the fused all-reduce + norm */
