@@ -274,7 +274,7 @@ void Ctx::xp_serve(XpState& x) {
                 bytes[i] = b->jobs[i].bytes;
             }
         }
-        if (!got || n == 0 || behind > kXpBehind) {
+        if (!got || n == 0 || rad_xp_behind(x.device) > kXpBehind) {
             if (got && n > 0) ++x.dropped;
             if (r.mark) rad_ride_release(r.mark, r.ms, kXpMarkHold);
             continue;
