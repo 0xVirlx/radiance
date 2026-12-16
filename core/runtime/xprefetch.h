@@ -65,6 +65,12 @@ struct XpStats {
     unsigned int stepped, hit, planned, pad;
 };
 
+#if defined(__HIPCC__)
+#define RAD_XP_HD __host__ __device__
+#else
+#define RAD_XP_HD
+#endif
+
 /* Accounting for one xp_step patch: `prior` is what its compare-and-swap returned and `expected`
  * what it tried to replace. A successful CAS applied the patch; it is a hit only when the current
  * routing-counts row says the layer routed the expert. */
@@ -72,7 +78,7 @@ struct XpCasAccount {
     bool stepped;
     bool hit;
 };
-inline XpCasAccount xp_cas_account(unsigned long long prior, unsigned long long expected,
+RAD_XP_HD inline XpCasAccount xp_cas_account(unsigned long long prior, unsigned long long expected,
                                    const int32_t* cnt, int32_t place) {
     XpCasAccount a{prior == expected, false};
     a.hit = a.stepped && cnt && place >= 0 && cnt[place] > 0;
@@ -81,7 +87,7 @@ inline XpCasAccount xp_cas_account(unsigned long long prior, unsigned long long 
 
 /* Whether xp_step may patch this layer: the DMA list wrote the request number after its copies,
  * so a late or dropped copy leaves `done` behind and no patch is applied. */
-inline bool xp_patches_ready(uint32_t done, uint32_t seq) { return done == seq; }
+RAD_XP_HD inline bool xp_patches_ready(uint32_t done, uint32_t seq) { return done == seq; }
 
 /* One payoff window: the counters moved since the previous snapshot, whether the window is judged,
  * and whether its hit share falls under `min_use`. A window with no stepped entries never rests

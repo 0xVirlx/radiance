@@ -278,3 +278,18 @@ TEST(xp_judge_ignores_dropped_late_and_failed_cas_entries) {
     CHECK(rest.rest);
     CHECK(rest.use < 0.30);
 }
+
+/* The counters are unsigned 32-bit; a window that spans a wrap-around still measures the true
+ * delta by unsigned subtraction (e.g. 100 steps before wrap and 600 after gives 700, judged). */
+TEST(xp_judge_window_unsigned_counter_wrap_around) {
+    XpWindowJudge w = xp_judge_window(600, 0xffffff9cu, 250, 0xffffff9cu, true, 512, 0.30);
+    CHECK_EQ(w.stepped, 700u);
+    CHECK_EQ(w.hit, 350u);
+    CHECK(w.judged);
+    CHECK(!w.rest);
+    CHECK(w.use > 0.49 && w.use < 0.51);
+
+    XpWindowJudge low = xp_judge_window(1, 0xfffffff0u, 0, 0xfffffff0u, true, 512, 0.30);
+    CHECK_EQ(low.stepped, 17u);
+    CHECK(!low.judged);
+}
