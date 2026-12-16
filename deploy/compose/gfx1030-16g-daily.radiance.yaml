@@ -41,9 +41,20 @@
 # (1097 dynamic slab slots) against 111.20 tok/s for 0.40 (485 dynamic slab slots).
 #
 # DFlash2's convolution masks the block position with block_size - 1, so the query block
-# (num-speculative-tokens + 1) must be a power of two and 4 draft tokens (block 5) are
-# refused at startup. Valid depths include 3 (block 4) and 7 (block 8, the trained
-# length): 3 favours chat latency, while 7 favours code generation and prefill decoding.
+# (num-speculative-tokens + 1) must still be a power of two and 4 draft tokens (block 5)
+# are refused at startup. 7 (block 8, the trained length) with draft-window: adaptive
+# proposes the full 8-token block and adapts per-sequence verification depth. Across 5
+# interleaved A/B pairs vs fixed u3 on a shared desktop whose contention noise swung
+# per-step latency ~3x (f4-p2: 2 pairs, f4-p2b: 3 pairs; RX 6900 XT 16 GB, same
+# IQ4R-v4 DFlash2 pack, expert-pin-top 0.35, io_uring), prefillDec improved +35-48%
+# (up to ~196-221 tok/s) and prefill #1 +2.5-4.0%; overall decodeMean rose +4.2%
+# median in f4-p2b (mean +8.2%; f4-p2 2-pair mean +5.9%). Chat stayed close to fixed
+# u3 despite the contention (f4-p2b mean -8.8%, median -5.2%; f4-p2 mean -2.8%), with
+# a host-independent ~10% reduction in chat steps (f4-p2b 707 vs 787, f4-p2 469 vs
+# 524). A separate F3-P2 comparison (f3-p2/SUMMARY.txt) put fixed u7 at 78.30 vs u3
+# 97.67 tok/s chat mean, indicative only due to a 0.44 GiB held-VRAM difference.
+# Fixed num-speculative-tokens: 3 remains an option if lowest single-step chat
+# variance is preferred.
 server:
   host: 0.0.0.0
   port: 8000
@@ -64,7 +75,8 @@ models:
     kv-cache-dtype: i8
     max-model-len: 4096
     max-num-seqs: 1
-    num-speculative-tokens: 3
+    num-speculative-tokens: 7
+    draft-window: adaptive
     vision-tower-placement: ram
     # Optional decode-hot profiling and pinning: record a first run with expert-stats at a
     # writable mounted path, copy the resulting radiance-expert-stats JSON under /models,
