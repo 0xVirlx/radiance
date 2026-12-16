@@ -63,7 +63,7 @@ struct XpState {
      * counters (stats_h lags one window); below kXpMinUse the prefetch rests. */
     int64_t      passes = 0, rest_until = 0, rests = 0;
     int64_t      calls = 0;
-    uint32_t     snap_copied = 0, snap_routed = 0;
+    uint32_t     snap_stepped = 0, snap_hit = 0;
     bool         have_snap = false, judge = false;
     int          restore_g  = -1;      /* the group the next step puts back */
     int          next_g     = 0;       /* monotonic round-robin slot cursor (never collides with restore_g) */

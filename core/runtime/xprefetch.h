@@ -36,15 +36,14 @@ constexpr int kXpMaxNe    = 512;
 constexpr int kXpMaxPools = 4;
 constexpr int kXpParts    = 4;    /* the weights one expert's unit is made of */
 
-/* One copied unit: its table entries, what they held and what they hold while patched, and where the
- * layer's routing counts say whether the step used it. */
+/* One copied unit: its table entries, what they held and what they hold while patched, and where
+ * the layer's routing counts say whether the step used it. */
 struct XpRec {
-    void**         ent[kXpParts];
-    void*          oldv[kXpParts];
-    void*          newv[kXpParts];
-    const int32_t* cnt;
-    int32_t        place;
-    int32_t        pad;
+    void**  ent[kXpParts];
+    void*   oldv[kXpParts];
+    void*   newv[kXpParts];
+    int32_t place;
+    int32_t pad;
 };
 struct XpJob {
     uint64_t src, dst, bytes, tag;    /* tag: the request's number, written after the rest */
@@ -59,10 +58,52 @@ struct XpPools {
     uint64_t lo[kXpMaxPools], hi[kXpMaxPools], stride[kXpMaxPools];
     int32_t  n;
 };
-/* Restored records: [0] units copied, [1] of them the step routed; [2] units planned. */
+/* Real prefetch accounting: `stepped` counts table-entry compare-and-swap transitions the step
+ * applied (patches that landed and matched), `hit` counts those whose expert the layer routed;
+ * `planned` counts units planned. A dropped or late copy and a failed CAS are never stepped. */
 struct XpStats {
-    unsigned int copied, routed, planned, pad;
+    unsigned int stepped, hit, planned, pad;
 };
+
+/* Accounting for one xp_step patch: `prior` is what its compare-and-swap returned and `expected`
+ * what it tried to replace. A successful CAS applied the patch; it is a hit only when the current
+ * routing-counts row says the layer routed the expert. */
+struct XpCasAccount {
+    bool stepped;
+    bool hit;
+};
+inline XpCasAccount xp_cas_account(unsigned long long prior, unsigned long long expected,
+                                   const int32_t* cnt, int32_t place) {
+    XpCasAccount a{prior == expected, false};
+    a.hit = a.stepped && cnt && place >= 0 && cnt[place] > 0;
+    return a;
+}
+
+/* Whether xp_step may patch this layer: the DMA list wrote the request number after its copies,
+ * so a late or dropped copy leaves `done` behind and no patch is applied. */
+inline bool xp_patches_ready(uint32_t done, uint32_t seq) { return done == seq; }
+
+/* One payoff window: the counters moved since the previous snapshot, whether the window is judged,
+ * and whether its hit share falls under `min_use`. A window with no stepped entries never rests
+ * (there is no division by zero, and fewer than `min_judged` patches is not judged). */
+struct XpWindowJudge {
+    uint32_t stepped = 0, hit = 0;
+    bool     judged = false, rest = false;
+    double   use = 0.0;
+};
+inline XpWindowJudge xp_judge_window(uint32_t stepped, uint32_t prev_stepped, uint32_t hit,
+                                     uint32_t prev_hit, bool judge, uint32_t min_judged,
+                                     double min_use) {
+    XpWindowJudge w;
+    w.stepped = stepped - prev_stepped;
+    w.hit = hit - prev_hit;
+    w.judged = judge && w.stepped > 0 && w.stepped >= min_judged;
+    if (w.judged) {
+        w.use = (double)w.hit / (double)w.stepped;
+        w.rest = (double)w.hit < min_use * (double)w.stepped;
+    }
+    return w;
+}
 
 /* Device bytes the prefetch takes for `layers` routed layers with largest expert unit `unit` bytes:
  * the ring and its side buffers (exactly what Ctx::xp_open allocates), each rounded to the card's
@@ -87,4 +128,5 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
                                   int32_t* nrec, rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
                                   void* stream);
 extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
-                                  const int32_t* pn, const uint32_t* done, uint32_t seq, void* stream);
+                                  const int32_t* pn, const uint32_t* done, uint32_t seq,
+                                  const int32_t* cnt, rad::XpStats* stats, void* stream);

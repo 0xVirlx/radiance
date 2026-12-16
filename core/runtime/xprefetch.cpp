@@ -22,7 +22,7 @@ extern "C" int rad_xp_plan_launch(const float*, uint32_t, uint32_t, uint32_t, vo
     return -1;
 }
 extern "C" int rad_xp_step_launch(const rad::XpRec*, const int32_t*, const rad::XpRec*, const int32_t*,
-                                  const uint32_t*, uint32_t, void*) {
+                                  const uint32_t*, uint32_t, const int32_t*, rad::XpStats*, void*) {
     return -1;
 }
 #endif
@@ -45,8 +45,8 @@ constexpr int64_t kXpMarkHold = 4096;
  * prediction always costs a little. On Qwen3.8-Flash-Next at --tp 1 break-even is near a quarter
  * of copies used (half were, and decode was 3.6% faster). Every kXpWindow predictions the share
  * used over the last window is judged; below kXpMinUse the prefetch rests for kXpRest passes. A
- * window with fewer than kXpMinJudged copies is not judged, which one sequence with few misses
- * never reaches. */
+ * window with fewer than kXpMinJudged stepped entries is not judged, which one sequence with few
+ * misses never reaches. */
 constexpr int64_t  kXpWindow    = 2048;
 constexpr double   kXpMinUse    = 0.30;
 constexpr uint32_t kXpMinJudged = 512;
@@ -221,12 +221,13 @@ void Ctx::xp_close() {
         x.pend.ms = nullptr;
         x.pend.valid = false;
     }
-    /* Summary: copies planned, and how many restored copies the step routed. */
+    /* Summary: copies planned, entries the step patched, and how many of those the layer routed. */
     if (x.stream && rad_memcpy_async(x.stats_h, x.stats, sizeof(XpStats), x.stream) >= 0 &&
         rad_stream_sync(x.stream) >= 0 && x.stats_h->planned)
-        RAD_INFO("rank %d: expert prefetch: %u copies planned, %u of %u looked back on routed (%.1f%%), %lld "
-                 "requests dropped behind a slow queue, %lld rests", rank_, x.stats_h->planned, x.stats_h->routed,
-                 x.stats_h->copied, x.stats_h->copied ? 100.0 * x.stats_h->routed / x.stats_h->copied : 0.0,
+        RAD_INFO("rank %d: expert prefetch: %u copies planned, %u of %u stepped entries hit a routed expert "
+                 "(%.1f%%), %lld requests dropped behind a slow queue, %lld rests", rank_, x.stats_h->planned,
+                 x.stats_h->hit, x.stats_h->stepped,
+                 x.stats_h->stepped ? 100.0 * x.stats_h->hit / x.stats_h->stepped : 0.0,
                  (long long)x.dropped.load(), (long long)x.rests);
     xp_free(x);
     xp_.reset();
@@ -331,17 +332,18 @@ bool Ctx::xp_bind(XpLayer& L, int layer) {
 void Ctx::xp_judge(XpState& x) {
     if (x.have_snap) {
         const volatile XpStats* h = x.stats_h;
-        const uint32_t copied = h->copied, routed = h->routed;
-        const uint32_t dc = copied - x.snap_copied, dr = routed - x.snap_routed;
-        x.snap_copied = copied;
-        x.snap_routed = routed;
-        if (x.judge && dc >= kXpMinJudged && (double)dr < kXpMinUse * (double)dc) {
+        const uint32_t stepped = h->stepped, hit = h->hit;
+        const XpWindowJudge w = xp_judge_window(stepped, x.snap_stepped, hit, x.snap_hit, x.judge,
+                                                kXpMinJudged, kXpMinUse);
+        x.snap_stepped = stepped;
+        x.snap_hit = hit;
+        if (w.rest) {
             x.rest_until = x.passes + kXpRest;
             x.judge = false;
             if (x.rests++ == 0)
-                RAD_INFO("rank %d: expert prefetch resting: the steps used %.0f%% of its last %u copies, under the "
-                         "%.0f%% that pays for them; it measures again every %lld passes", rank_,
-                         100.0 * dr / dc, dc, 100.0 * kXpMinUse, (long long)kXpRest);
+                RAD_INFO("rank %d: expert prefetch resting: the steps hit %.0f%% of its last %u stepped entries, "
+                         "under the %.0f%% that pays for them; it measures again every %lld passes", rank_,
+                         100.0 * w.use, w.stepped, 100.0 * kXpMinUse, (long long)kXpRest);
         } else {
             x.judge = true;
         }
@@ -492,7 +494,9 @@ int Ctx::xp_step_run(int layer) {
     const XpRec* prec = patch ? x.rec + (size_t)L->g * kXpSlots : nullptr;
     const int32_t* pn = patch ? x.nrec + L->g : nullptr;
     const uint32_t* done = patch ? (const uint32_t*)rad_dev_device_ptr(x.done + L->g) : nullptr;
-    if (rad_xp_step_launch(rrec, rn, prec, pn, done, patch ? L->seq : 0, (void*)cur_stream())) return RAD_E_DEVICE;
+    const int32_t* cnt = patch ? route_counts(layer, route_n_expert_) : nullptr;
+    if (rad_xp_step_launch(rrec, rn, prec, pn, done, patch ? L->seq : 0, cnt, x.stats, (void*)cur_stream()))
+        return RAD_E_DEVICE;
     x.restore_g = patch ? L->g : -1;
     if (L) L->want = false;
     return RAD_OK;

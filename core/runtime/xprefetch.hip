@@ -89,11 +89,10 @@ __global__ __launch_bounds__(256) void xp_logits(const uint16_t* __restrict__ h,
 }
 #pragma clang diagnostic pop
 
-/* One block. Counts whether the step routed the group's previous records, takes each row's top-k
- * with softmax probabilities, keeps distinct experts whose entries all sit in one pinned pool slot,
- * scores each by its highest probability (x1.5 if the previous pass routed it at this layer), and
- * writes the kXpSlots best as jobs, then the mailbox number. xp_step has already restored the
- * previous records' entries. */
+/* One block. Takes each row's top-k with softmax probabilities, keeps distinct experts whose
+ * entries all sit in one pinned pool slot, scores each by its highest probability (x1.5 if the
+ * previous pass routed it at this layer), and writes the kXpSlots best as jobs, then the mailbox
+ * number. xp_step has already restored the previous records' entries. */
 constexpr float kXpPrevBoost = 0.5f;
 __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uint32_t rows, uint32_t ne,
                                                uint32_t k, void** const* __restrict__ map,
@@ -111,15 +110,6 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
     __shared__ int      s_n;
     const uint32_t tid = threadIdx.x, lane = tid % warpSize, wave = tid / warpSize;
     const uint32_t nw = blockDim.x / warpSize;
-
-    if (tid == 0) {
-        const int nr = *nrec;
-        for (int t = 0; t < nr; ++t) {
-            const rad::XpRec& rc = rec[t];
-            atomicAdd(&stats->copied, 1u);
-            if (rc.cnt && rc.place >= 0 && rc.cnt[rc.place] > 0) atomicAdd(&stats->routed, 1u);
-        }
-    }
 
     /* Rank-major order: o = j * rows + r, every row's first choice before any second one. */
     for (uint32_t r = wave; r < rows; r += nw) {
@@ -234,7 +224,6 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
             __hip_atomic_store(&box->jobs[j].src, base, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             __hip_atomic_store(&box->jobs[j].dst, dst, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             __hip_atomic_store(&box->jobs[j].bytes, st, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-            rec[j].cnt = cnt;
             rec[j].place = place ? place[e] : -1;
         }
         void** ent = map[(size_t)e * rad::kXpParts + q];
@@ -266,7 +255,8 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
  * number, which the DMA list writes after its copies. */
 __global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rrec, const int32_t* __restrict__ rn,
                                                const rad::XpRec* __restrict__ prec, const int32_t* __restrict__ pn,
-                                               const uint32_t* done, uint32_t seq) {
+                                               const uint32_t* done, uint32_t seq,
+                                               const int32_t* __restrict__ cnt, rad::XpStats* stats) {
     const int t = (int)threadIdx.x;
     if (rrec && t < *rn * rad::kXpParts) {
         const rad::XpRec& r = rrec[t / rad::kXpParts];
@@ -275,12 +265,18 @@ __global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rr
             atomicCAS((unsigned long long*)r.ent[q], (unsigned long long)r.newv[q], (unsigned long long)r.oldv[q]);
     }
     if (!prec) return;
-    if (__hip_atomic_load((uint32_t*)done, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != seq) return;
+    const uint32_t landed = __hip_atomic_load((uint32_t*)done, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    if (!rad::xp_patches_ready(landed, seq)) return;
     if (t >= *pn * rad::kXpParts) return;
     const rad::XpRec& r = prec[t / rad::kXpParts];
     const int q = t % rad::kXpParts;
-    if (r.ent[q])
-        atomicCAS((unsigned long long*)r.ent[q], (unsigned long long)r.oldv[q], (unsigned long long)r.newv[q]);
+    if (!r.ent[q]) return;
+    const unsigned long long expected = (unsigned long long)r.oldv[q];
+    const unsigned long long prior =
+        atomicCAS((unsigned long long*)r.ent[q], expected, (unsigned long long)r.newv[q]);
+    const rad::XpCasAccount a = rad::xp_cas_account(prior, expected, cnt, r.place);
+    if (stats && a.stepped) atomicAdd(&stats->stepped, 1u);
+    if (stats && a.hit) atomicAdd(&stats->hit, 1u);
 }
 
 }  // namespace
@@ -305,7 +301,9 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
 }
 
 extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
-                                  const int32_t* pn, const uint32_t* done, uint32_t seq, void* stream) {
-    hipLaunchKernelGGL(xp_step, dim3(1), dim3(128), 0, (hipStream_t)stream, rrec, rn, prec, pn, done, seq);
+                                  const int32_t* pn, const uint32_t* done, uint32_t seq,
+                                  const int32_t* cnt, rad::XpStats* stats, void* stream) {
+    hipLaunchKernelGGL(xp_step, dim3(1), dim3(128), 0, (hipStream_t)stream, rrec, rn, prec, pn, done, seq, cnt,
+                       stats);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
