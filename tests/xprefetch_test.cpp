@@ -19,8 +19,11 @@ static_assert(sizeof(void*) == 8, "xp_step's table patches hold 64-bit pointers"
 
 /* Small mirror of xp_plan's record layout for one layer: `vals` are the table entries and each
  * XpRec's ent[q] points into them. A plan copies from oldv to newv only for non-null entries. */
+static void* xp_ptr(uint64_t v) { return reinterpret_cast<void*>(static_cast<uintptr_t>(v)); }
+static uint64_t xp_val(const void* p) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)); }
+
 struct StepFixture {
-    std::deque<uint64_t> vals;   /* stable addresses for the records' ent pointers */
+    std::deque<void*>    vals;   /* stable addresses for the records' ent pointers */
     std::vector<XpRec>   rec;
 
     /* Adds a unit whose `n_parts` non-null entries hold `oldv` and are planned to become `newv`. */
@@ -34,10 +37,10 @@ struct StepFixture {
                 rec[(size_t)r].newv[q] = nullptr;
                 continue;
             }
-            vals.push_back(oldv[q]);
-            rec[(size_t)r].ent[q] = (void**)&vals.back();
-            rec[(size_t)r].oldv[q] = (void*)oldv[q];
-            rec[(size_t)r].newv[q] = (void*)newv[q];
+            vals.push_back(xp_ptr(oldv[q]));
+            rec[(size_t)r].ent[q] = &vals.back();
+            rec[(size_t)r].oldv[q] = xp_ptr(oldv[q]);
+            rec[(size_t)r].newv[q] = xp_ptr(newv[q]);
         }
         rec[(size_t)r].place = place;
         rec[(size_t)r].pad = 0;
@@ -52,12 +55,11 @@ void run_step(StepFixture& f, uint32_t done, uint32_t seq, const int32_t* cnt, X
     for (const XpRec& r : f.rec) {
         for (int q = 0; q < kXpParts; ++q) {
             if (!r.ent[q]) continue;
-            const unsigned long long expected = (unsigned long long)r.oldv[q];
-            unsigned long long prior = expected;
-            __atomic_compare_exchange_n((unsigned long long*)r.ent[q], &prior,
-                                        (unsigned long long)r.newv[q], false, __ATOMIC_SEQ_CST,
+            void* expected = r.oldv[q];
+            void* prior = expected;
+            __atomic_compare_exchange_n(r.ent[q], &prior, r.newv[q], false, __ATOMIC_SEQ_CST,
                                         __ATOMIC_SEQ_CST);
-            const XpCasAccount a = xp_cas_account(prior, expected, cnt, r.place);
+            const XpCasAccount a = xp_cas_account(xp_val(prior), xp_val(expected), cnt, r.place);
             if (a.stepped) ++stats.stepped;
             if (a.hit) ++stats.hit;
         }
@@ -84,18 +86,18 @@ TEST(xp_step_accounts_real_cas_hits_and_failures_per_entry) {
      * Only entry 1 applies: one stepped, one hit; entry 0 keeps the mover's value. */
     const int c = f.add(2, c_old, c_new, 3);
     /* Point c's first table entry at a live winning value through its own slot. */
-    uint64_t winner = 0x777;
-    f.rec[(size_t)c].ent[0] = (void**)&winner;
+    void* winner = xp_ptr(0x777);
+    f.rec[(size_t)c].ent[0] = &winner;
 
     XpStats stats{};
     run_step(f, 7, 7, cnt, stats);
     CHECK_EQ(stats.stepped, 4u);
     CHECK_EQ(stats.hit, 3u);
-    CHECK_EQ((uint64_t)*f.rec[0].ent[0], 0x900ull);
-    CHECK_EQ((uint64_t)*f.rec[0].ent[1], 0xa00ull);
-    CHECK_EQ((uint64_t)*f.rec[1].ent[0], 0xb00ull);
-    CHECK_EQ(winner, 0x777ull);
-    CHECK_EQ((uint64_t)*f.rec[(size_t)c].ent[1], 0xd00ull);
+    CHECK_EQ(xp_val(*f.rec[0].ent[0]), 0x900ull);
+    CHECK_EQ(xp_val(*f.rec[0].ent[1]), 0xa00ull);
+    CHECK_EQ(xp_val(*f.rec[1].ent[0]), 0xb00ull);
+    CHECK_EQ(xp_val(winner), 0x777ull);
+    CHECK_EQ(xp_val(*f.rec[(size_t)c].ent[1]), 0xd00ull);
 }
 
 /* No current routing row, a negative place or a zero/negative count still steps a successful CAS
@@ -155,14 +157,14 @@ TEST(xp_step_dropped_and_late_copies_do_not_step_or_hit) {
     run_step(f, 6, 7, cnt, dropped);   /* a previous request's done word */
     CHECK_EQ(dropped.stepped, 0u);
     CHECK_EQ(dropped.hit, 0u);
-    CHECK_EQ((uint64_t)*f.rec[0].ent[0], oldv[0]);
-    CHECK_EQ((uint64_t)*f.rec[0].ent[1], oldv[1]);
+    CHECK_EQ(xp_val(*f.rec[0].ent[0]), oldv[0]);
+    CHECK_EQ(xp_val(*f.rec[0].ent[1]), oldv[1]);
 
     XpStats late{};
     run_step(f, 0, 7, cnt, late);      /* request never landed before this step */
     CHECK_EQ(late.stepped, 0u);
     CHECK_EQ(late.hit, 0u);
-    CHECK_EQ((uint64_t)*f.rec[0].ent[1], oldv[1]);
+    CHECK_EQ(xp_val(*f.rec[0].ent[1]), oldv[1]);
 
     /* The same seq with done equal to zero is ready, and then the patch applies. */
     CHECK(xp_patches_ready(0, 0));
@@ -170,7 +172,7 @@ TEST(xp_step_dropped_and_late_copies_do_not_step_or_hit) {
     run_step(f, 0, 0, cnt, zero_seq);
     CHECK_EQ(zero_seq.stepped, 2u);
     CHECK_EQ(zero_seq.hit, 2u);
-    CHECK_EQ((uint64_t)*f.rec[0].ent[1], newv[1]);
+    CHECK_EQ(xp_val(*f.rec[0].ent[1]), newv[1]);
 }
 
 /* The judge measures hits over stepped entries in the window, ignores windows below the minimum,
@@ -255,11 +257,11 @@ TEST(xp_judge_ignores_dropped_late_and_failed_cas_entries) {
      * real window rests, while counting planned copies and their routed old values would have
      * reported 340/712 and kept going. */
     StepFixture mixed_failed;
-    uint64_t moved[200];
-    for (int i = 0; i < 200; ++i) moved[i] = 0x999;
+    void* moved[200];
+    for (int i = 0; i < 200; ++i) moved[i] = xp_ptr(0x999);
     for (int i = 0; i < 200; ++i) {
         mixed_failed.add(1, oldv, newv, 0);
-        mixed_failed.rec.back().ent[0] = (void**)&moved[i];
+        mixed_failed.rec.back().ent[0] = &moved[i];
     }
     XpStats mixed_stats{};
     StepFixture mixed_routed, mixed_not;
@@ -272,7 +274,7 @@ TEST(xp_judge_ignores_dropped_late_and_failed_cas_entries) {
     run_step(mixed_failed, 1, 1, routed, mixed_stats);
     CHECK_EQ(mixed_stats.stepped, 512u);
     CHECK_EQ(mixed_stats.hit, 140u);
-    for (int i = 0; i < 200; ++i) CHECK_EQ(moved[i], 0x999ull);
+    for (int i = 0; i < 200; ++i) CHECK_EQ(xp_val(moved[i]), 0x999ull);
     XpWindowJudge rest = xp_judge_window(mixed_stats.stepped, 0, mixed_stats.hit, 0, true, 512, 0.30);
     CHECK(rest.judged);
     CHECK(rest.rest);
