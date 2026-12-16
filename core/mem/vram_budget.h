@@ -62,9 +62,15 @@ struct VramFacts {
     /* Hardware queues this rank creates after `free` was read (compute stream, expert mover, and
      * the second compute lane if declared), at `queue_bytes` each. Measured by creating one: the
      * driver backs every queue with its own VRAM beside the engine's kernel-argument ring (33 MiB
-     * per queue on an R9700, 8x the ring). */
+     * per queue on an R9700, 8x the ring). `idle_queues` are already open in the backend's
+     * reusable pool when `free` was read (charged to `already held`) and are reused by the next
+     * streams, so only `max(0, n_queues - idle_queues)` are charged anew. */
     int     n_queues    = 0;
+    int     idle_queues = 0;
     int64_t queue_bytes = 0;
+    /* True when `queue_bytes` came from a cached or fresh probe; false when it is the conservative
+     * fallback for a card whose probe was skipped or unverified. */
+    bool    queue_bytes_measured = false;
     int64_t queue_scratch = 0;   /* resident queue scratch (rad_dev_resident_scratch_bytes), once a card */
     /* The next-layer expert prefetch's ring and buffers (xprefetch.h), when enabled; its stream is
      * one of `n_queues`. */
@@ -105,10 +111,13 @@ struct VramFacts {
 struct VramBudget {
     int64_t capacity = 0, already_held = 0, headroom = 0, arena = 0, staging = 0;
     int64_t drift = 0;                /* kDriverDrift: what already_held moves by after it is read */
-    int64_t queues = 0;               /* n_queues * queue_bytes, from the rank that needs most */
+    int64_t queues = 0;               /* new queues * queue_bytes + resident queue scratch, the rank that needs most */
     int64_t prefetch = 0;             /* the expert prefetch's ring and buffers */
     int     n_queues = 0;
+    int     idle_queues = 0;          /* of n_queues, already held and reused (not charged) */
     int64_t queue_bytes = 0;
+    bool    queue_bytes_measured = false;  /* false when queue_bytes is the conservative fallback */
+    int64_t queue_scratch = 0;        /* resident queue scratch charged inside queues */
     int64_t claimable = 0;            /* after the fixed terms above */
     int64_t statics = 0;              /* off the top, before the split sees anything */
     int64_t elastic = 0;              /* claimable - statics: what experts and cache share */
@@ -161,6 +170,25 @@ int vram_budget_trial(const Config& cfg, const std::vector<VramFacts>& per_rank,
  * cache; `want` the whole expert plane and the cache at its ceiling instead. A fleet grants a
  * claim between the two (Config::vram_claim, docs/MULTIMODEL.md §6.3). */
 void vram_budget_need(const std::vector<VramFacts>& per_rank, int64_t* need, int64_t* want);
+
+/* The idle reusable queues a rank may credit against its queue charge. The count is a snapshot,
+ * not a reservation: in a multi-model fleet concurrent loads can reuse the same idle queues and
+ * fleet trims can close them before this engine opens its streams, so only an exclusive engine
+ * (no fleet broker) may credit them; a fleet load keeps the conservative 0. */
+int vram_budget_idle_credit(int n_queues, int idle_queues, bool exclusive);
+
+/* One hardware queue's bytes from the plan probe's free-memory delta. A warm reusable pool can
+ * hand both probe streams existing queues, leaving the measured delta 0 even when newly needed
+ * queues will be opened, or a concurrent fleet allocation can move the free reading by a few MiB
+ * (idle queues may be returned or taken, so a later probe is not trusted either): a positive
+ * `*cached` entry is authoritative and is never overwritten. Only when no positive measurement is
+ * known may a verified `fresh` queue measurement populate `*cached`; otherwise fall back to the
+ * conservative driver-backed queue footprint. A backend that maps no queue VRAM (`card` false:
+ * the host backend) keeps the measured value, 0. When `measured_out` is given, it reports true
+ * when the returned bytes are a cached or fresh measurement, false when they are the conservative
+ * fallback. */
+int64_t vram_budget_queue_bytes(int64_t measured, bool fresh, int64_t* cached, bool card,
+                                bool* measured_out = nullptr);
 
 /* Re-split for an uneven world's cheaper rank. The resolver derives the most expensive rank's
  * split, and one block table serves every rank, so a rank whose cache costs less per token (e.g.

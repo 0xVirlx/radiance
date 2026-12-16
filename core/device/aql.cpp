@@ -2345,6 +2345,15 @@ void a_stream_counts(int ord, int* open, int* idle) {
     if (idle) *idle = k;
 }
 
+/* The kept queues a new stream would take from their priority bucket before opening one. Every
+ * Stream in a bucket was created with kQueuePackets, the same ring size a new stream asks for, so
+ * every kept queue is reusable. */
+int a_stream_idle_count(int ord, int high_priority) {
+    if (ord < 0 || ord >= kMaxDevices || ord >= (int)G().dev.size()) return 0;
+    std::lock_guard<std::mutex> lk(g_spare_mu);
+    return (int)g_spare[ord][high_priority ? 1 : 0].size();
+}
+
 /* Card `ord`'s kept queues destroyed until `keep` are left, the number destroyed. A queue takes
  * about 41 MiB of the card (its context save area, mostly), and the kept ones are what a model
  * that needs nearly all of a card is short of.
@@ -5566,6 +5575,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.vmem_trim = a_vmem_trim;
         g_aql.stream_counts = a_stream_counts;
         g_aql.stream_trim = a_stream_trim;
+        g_aql.idle_queues = a_stream_idle_count;
         g_aql.alloc = a_alloc;
         g_aql.map_file = a_map_file;
         g_aql.free = a_free;

@@ -2342,6 +2342,11 @@ int declare_ring_windows(KVManager& kv, const Program& prog) {
     return RAD_OK;
 }
 
+/* Last positive queue-byte measurement per card, for a warm reusable pool whose probe reused
+ * idle queues instead of measuring a fresh one. */
+static std::mutex g_queue_probe_mu;
+static std::map<int, int64_t> g_queue_probe_cache;
+
 int Engine::plan() {
     /* The budget is resolved once, for every rank, before any rank allocates. vram_budget_resolve
      * folds the smallest capacity with the largest program so one split fits every card, and
@@ -2367,18 +2372,6 @@ int Engine::plan() {
         for (auto& r : ranks_) {
             RAD_TRY(rad_dev_set(r->device));
             VramFacts f{};
-            /* One hardware queue's VRAM, measured as the difference between creating the first and
-             * the second queue (the runtime's one-time setup lands on the first, and is charged to
-             * `already held`). The compute stream, the mover's and a second lane are created after
-             * this reading, and the driver backs each with VRAM beyond its ring. */
-            {
-                RadStream q[2] = { nullptr, nullptr };
-                RadDeviceProps a{}, b{};
-                if (rad_stream_create(&q[0], 0) >= 0 && rad_dev_props(r->device, &a) >= 0 &&
-                    rad_stream_create(&q[1], 0) >= 0 && rad_dev_props(r->device, &b) >= 0)
-                    f.queue_bytes = std::max<int64_t>(a.vram_free - b.vram_free, 0);
-                for (RadStream s : q) if (s) rad_stream_destroy(s);
-            }
             f.n_queues = 2 + (r->program.scratch_regions > 1 ? 1 : 0);
             f.queue_scratch = 0;   /* set below, once props are read */
             /* The weights' cost, split into the fixed floor and the elastic plane
@@ -2399,6 +2392,85 @@ int Engine::plan() {
                 f.n_queues += 1;
                 f.prefetch = xp_device_bytes(wf.expert_unit_max, nl);
             }
+            /* One hardware queue's VRAM, measured as the difference between creating two queues
+             * (the runtime's one-time setup lands on the first, and is charged to `already held`).
+             * The compute stream, the mover's and a second lane are created after this reading,
+             * and the driver backs each with VRAM beyond its ring. A warm reusable pool would hand
+             * both probe streams existing queues and measure 0: when queue bytes are still needed
+             * and the engine opens more queues than are idle, consume the kept queues first and
+             * measure a fresh one instead. Only an exclusive engine with an empty cache probes: a
+             * fleet engine shares the card with concurrent loads and trims, so its probe is neither
+             * reliable nor harmless (draining or growing the idle queue pool affects the others). */
+            const bool card = !device_is_host();
+            const bool exclusive = broker_ == nullptr;
+            const int idle_before = std::max(0, dev_idle_queue_count(r->device, 0));
+            int64_t cached = 0;
+            if (card) {
+                std::lock_guard<std::mutex> lk(g_queue_probe_mu);
+                const auto it = g_queue_probe_cache.find(r->device);
+                if (it != g_queue_probe_cache.end()) cached = it->second;
+            }
+            const bool need_fresh = card && cached <= 0 &&
+                                    (!exclusive || f.n_queues > idle_before);
+            int64_t measured = 0;
+            bool measured_fresh = false;
+            /* Skip probing entirely when a cached measurement exists or when this is a fleet
+             * engine: a fleet probe could drain or grow the idle pool and a concurrent allocation
+             * or trim could create or return a queue, overwriting the cache with a small delta (or
+             * 0). With no probe, `vram_budget_queue_bytes` keeps the cached value or uses the
+             * conservative fallback directly. */
+            if (exclusive && cached == 0) {
+                std::vector<RadStream> streams;
+                streams.reserve((size_t)idle_before + 2);
+                auto open = [&](RadStream* s) {
+                    *s = nullptr;
+                    if (rad_stream_create(s, 0) < 0) return false;
+                    streams.push_back(*s);
+                    return true;
+                };
+                RadDeviceProps a{}, b{};
+                if (need_fresh && idle_before > 0) {
+                    /* Earlier queues already paid the runtime's one-time setup, so one fresh
+                     * queue's delta is the per-queue cost. */
+                    bool ok = true;
+                    for (int i = 0; i < idle_before && ok; ++i) {
+                        RadStream s = nullptr;
+                        ok = open(&s);
+                    }
+                    RadStream fresh = nullptr;
+                    if (ok && rad_dev_props(r->device, &a) >= 0 && open(&fresh) &&
+                        rad_dev_props(r->device, &b) >= 0)
+                        measured = std::max<int64_t>(a.vram_free - b.vram_free, 0);
+                    measured_fresh = true;
+                } else {
+                    RadStream q0 = nullptr, q1 = nullptr;
+                    if (open(&q0) && rad_dev_props(r->device, &a) >= 0 && open(&q1) &&
+                        rad_dev_props(r->device, &b) >= 0)
+                        measured = std::max<int64_t>(a.vram_free - b.vram_free, 0);
+                    /* Without idle queues to reuse, the second stream opened a fresh queue and
+                     * measured the real per-queue cost. */
+                    measured_fresh = idle_before == 0;
+                }
+                for (RadStream s : streams) if (s) rad_stream_destroy(s);
+            }
+            bool queue_bytes_measured = false;
+            if (card) {
+                std::lock_guard<std::mutex> lk(g_queue_probe_mu);
+                f.queue_bytes = vram_budget_queue_bytes(measured, measured_fresh,
+                                                        &g_queue_probe_cache[r->device], card,
+                                                        &queue_bytes_measured);
+            } else {
+                f.queue_bytes = vram_budget_queue_bytes(measured, measured_fresh, nullptr, card,
+                                                        &queue_bytes_measured);
+            }
+            f.queue_bytes_measured = queue_bytes_measured;
+            /* Any queue probe above closed its streams into the backend's reusable pool, and the
+             * free reading below already has them counted in `already held`. The engine's streams
+             * (all normal priority) take them before creating queues, so charge only the rest. A
+             * fleet's concurrent loads and trims can invalidate this snapshot before the streams
+             * open, so only an exclusive engine (no broker) credits it. */
+            const int idle_queues = dev_idle_queue_count(r->device, 0);
+            f.idle_queues = vram_budget_idle_credit(f.n_queues, idle_queues, exclusive);
             RadDeviceProps props{};
             rad_dev_props(r->device, &props);
             f.queue_scratch = rad_dev_resident_scratch_bytes(&props);
@@ -2498,7 +2570,8 @@ int Engine::plan() {
                                                         : BatchBuilder::device_bytes(r->program, cfg_, kg);
             if (f.staging < 0) return RAD_E_INVAL;
             late_step_bytes_ = std::max(late_step_bytes_, f.staging);
-            int64_t lazy = r->program.scratch_regions > 1 ? f.queue_bytes : 0;
+            int64_t lazy =
+                r->program.scratch_regions > 1 && f.idle_queues < f.n_queues ? f.queue_bytes : 0;
             /* The KV tiers' copy staging, built by TierExec::device_init on the first copy out.
              * The cached groups are settled later, so every paged group is counted (an upper
              * bound), each with the blocks an entry at the lcm of their block sizes holds
@@ -2718,6 +2791,7 @@ int Engine::plan() {
                 facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
         VramBudget vb;
         RAD_TRY(vram_budget_resolve(cfg_, facts, &vb));
+        vram_unusable_bytes_ = vb.unusable;
         xflex_claimed_ = vb.experts;
         if (!vb.report.empty()) RAD_INFO("%s", vb.report.c_str());
         decide("vram split",
@@ -3967,22 +4041,36 @@ int Engine::start() {
         } else if (!broker_ && got > want + 256 * MiB) {
             /* Not a fault: neither pool could use more (e.g. a small dense model at its largest
              * context), reported on vram_budget.cpp's `unusable` line, or a re-split rank's
-             * unusable remainder (the `kv: rank N ...` line). */
+             * unusable remainder (the `kv: rank N ...` line); or the free VRAM is what lazy and
+             * first-use reservations have not claimed yet (resident queue scratch, the second
+             * lane's queue, kernel workspace). */
             const int64_t unclaimed_mib =
                 (cfg_.vram_weights_mib + cfg_.vram_kv_mib) -
                 (rank_cfg_[ri].vram_weights_mib + rank_cfg_[ri].vram_kv_mib);
-            if (unclaimed_mib > 0)
+            const char* lazy =
+                "The remaining free VRAM is mostly lazy/first-use reservations (resident scratch, "
+                "lazy queues, kernel workspace) or allocator slack not yet materialized at startup.";
+            if (vram_unusable_bytes_ > 0 && unclaimed_mib > 0)
                 RAD_INFO("card %d settled at %s free against %s. The split accounted for it: %lld "
                          "MiB are what rank %d's weights could not use of what its KV pool did not "
                          "need, on the `kv: rank %d ...` line above, and the rest is the `unusable` "
                          "line of the VRAM budget.",
                          r->device, humanb(got).c_str(), asked.c_str(), (long long)unclaimed_mib,
                          r->index, r->index);
-            else
+            else if (vram_unusable_bytes_ > 0)
                 RAD_INFO("card %d settled at %s free against %s. The split accounted for it: "
                          "neither pool could address another byte, which is the `unusable` line of "
                          "the VRAM budget above.",
                          r->device, humanb(got).c_str(), asked.c_str());
+            else if (unclaimed_mib > 0)
+                RAD_INFO("card %d settled at %s free against %s. The split accounted for %lld MiB: "
+                         "what rank %d's weights could not use of what its KV pool did not need, on "
+                         "the `kv: rank %d ...` line above. %s",
+                         r->device, humanb(got).c_str(), asked.c_str(), (long long)unclaimed_mib,
+                         r->index, r->index, lazy);
+            else
+                RAD_INFO("card %d settled at %s free against %s. %s",
+                         r->device, humanb(got).c_str(), asked.c_str(), lazy);
         } else
             RAD_INFO("card %d settled at %s free, against %s",
                      r->device, humanb(got).c_str(), asked.c_str());

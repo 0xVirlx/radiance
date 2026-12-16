@@ -444,6 +444,9 @@ struct DeviceBackend {
      * packet. Null on a backend that keeps none. */
     void    (*stream_counts)(int device, int* open, int* idle);
     int     (*stream_trim)(int device, int keep);
+    /* ---- how many kept queues card `device` has that rad_stream_create with `high_priority`
+     * would reuse before creating a new one. Null on a backend that keeps none. */
+    int     (*idle_queues)(int device, int high_priority);
     /* ---- rad_memcpy_2d_cvt_async. Null on a backend that cannot convert on a copy; the call is
      * then refused (RAD_E_UNSUPPORTED). */
     int     (*memcpy_2d_cvt_async)(void* dst, int64_t dpitch, int dst_dtype, const void* src,
@@ -785,6 +788,10 @@ int64_t dev_vmem_trim(int device);
 /* The hardware queues card `device` has open, and how many of them are kept for its next streams
  * (0 and 0 on a backend that keeps none). */
 void    dev_stream_counts(int device, int* open, int* idle);
+/* The kept queues on card `device` that a rad_stream_create with the same priority would reuse
+ * before opening a new queue: 0 on a backend that keeps none. Every kept queue has the ring size
+ * rad_stream_create asks for (a backend keeps only queues it created), so each is reusable. */
+int     dev_idle_queue_count(int device, int high_priority);
 /* Card `device`'s kept queues destroyed until `keep` are left: the number destroyed, about 41 MiB
  * of the card each. Nothing is destroyed while any queue of the card holds a packet, and the
  * caller sees to it that nothing is launched on the card during the call: destroying a queue

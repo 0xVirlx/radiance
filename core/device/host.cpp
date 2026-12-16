@@ -1066,7 +1066,7 @@ const DeviceBackend g_host = {
     h_vmem_commit_units,
     nullptr,                     /* vmem_trim: keeps nothing */
     nullptr, nullptr,            /* peer_launch, cards_claim */
-    nullptr, nullptr,            /* stream_counts, stream_trim */
+    nullptr, nullptr, nullptr,   /* stream_counts, stream_trim, idle_queues */
     h_memcpy_2d_cvt_async,
 };
 
