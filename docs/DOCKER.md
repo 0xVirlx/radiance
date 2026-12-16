@@ -140,6 +140,39 @@ radiance version (`docs/PLUGIN.md` §13). The engine in the image starts on any 
 image's `GPU_TARGETS` are what its bundled kernel libraries (`libr4d`, `libhalo`, `libr3d`,
 `libgeneric`) are compiled for, not a limit on the cards the engine runs on.
 
+## Podman
+
+Podman runs the same image. In the tested installation (Podman 6.2.1 with its packaged
+`containers-common` default seccomp profile), the default profile refuses `io_uring_setup`,
+`io_uring_enter` and `io_uring_register` with `ENOSYS`, so the n-gram table's reads fall back to
+synchronous pread. It also allows calls such as `unshare` that Docker's default profile denies.
+`deploy/compose/seccomp-radiance.json` is derived from Docker's default profile (Moby
+`profiles/default.json`) plus only the three io_uring calls and the ROCm NUMA calls `mbind`,
+`set_mempolicy` and `get_mempolicy`; it omits `vmsplice` to match Podman's packaged default
+restriction, and the rest of the profile is unchanged. Podman 6.2.1 accepts it and applies its
+capability gates and default `EPERM` as written.
+
+```sh
+podman run -d --name radiance --network=host --init \
+    --device /dev/kfd --device /dev/dri \
+    --group-add=keep-groups \
+    --ipc=host --ulimit memlock=-1:-1 \
+    --security-opt seccomp=/srv/radiance/deploy/compose/seccomp-radiance.json \
+    -v /srv/models/rad:/models:ro \
+    -v /srv/radiance/radiance.yaml:/etc/radiance/radiance.yaml:ro \
+    radiance --config /etc/radiance/radiance.yaml
+```
+
+`--group-add=keep-groups` keeps the invoking user's supplementary groups and requires `crun`,
+Podman's default runtime. On another runtime such as `runc`, pass the `render` and `video` group
+GIDs numerically instead, as in the Docker example above:
+`--group-add "$(getent group render | cut -d: -f3)" --group-add "$(getent group video | cut -d: -f3)"`.
+
+On an SELinux-enforcing host where access to `/dev/kfd` or `/dev/dri` is blocked, adding
+`--security-opt label=disable` allows the container to reach the devices, but it disables SELinux
+container separation for it, so use it only when the host policy blocks the devices and that
+tradeoff is acceptable.
+
 ## Compose
 
 `deploy/compose/` has four compose files — `tp1.yaml` for one card (`RADIANCE_GPU` names it),
