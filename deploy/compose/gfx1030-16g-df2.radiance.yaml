@@ -1,0 +1,59 @@
+# A single-model configuration for Qwen4-35B-A3B IQ4R-V4 DFlash2 on one 16 GB Radeon RX
+# 6900 XT (gfx1030, 15.98 GiB VRAM). An entry's name under `models:` is the model id a
+# request gives; its `model:` is a file under /models, where the container mounts the model.
+#
+#   RADIANCE_API_KEY=x radiance --config gfx1030-16g-df2.radiance.yaml --check
+#
+# validates it and serves nothing (the key's variable has to be set). Written for a host
+# whose desktop and driver hold about 4.2 GiB of the card:
+# - gpu-headroom-mib: 256 targets a reserve of ~345 MiB (256 MiB headroom plus ~89 MiB kept
+#   for the step staging), where a fixed gpu-memory-mib: 14336 left 1.98 GiB unclaimed; on
+#   the recovery benchmark the card actually settled at ~866 MiB free;
+# - vision-tower-placement: ram moves the 852 MiB encoder towers to pinned host RAM
+#   (the 970 MiB token embedding is already in host RAM), freeing the same VRAM for experts;
+# - host-pool-mib: 20480 pins the spilled experts and the towers in host memory, so the
+#   card's ~3.2 GiB of static weights and its expert slab cover ~4200-5600 of the 10240
+#   routed experts (~41-55% resident, the rest read over the link from the host pool);
+# - ngram-placement: disk keeps the 19.07 GiB n-gram table mapped from the model container,
+#   and kv-cache-dtype: i8 with max-model-len: 4096 keeps the KV pool at ~177 MiB.
+#
+# Decode-hot residency pinning is optional and needs a decode profile recorded by a first
+# run with `expert-stats:` set to a writable mounted path (it is written every 30 s and at
+# graceful shutdown; allow the stop time to drain, e.g. `podman stop -t 120`). Point
+# `expert-profile:` at that radiance-expert-stats JSON and set `expert-pin-top: 0.35` to
+# keep the hottest 35% of routed experts resident and unmovable. At an emulated ~4.2 GiB
+# held, 0.35 measured 113.21 tok/s mean while keeping 1097 dynamic slab slots, against
+# 111.20 tok/s mean for 0.40 with 485 dynamic slab slots, so 0.40 has much less room to
+# adapt.
+#
+# DFlash2's convolution masks the block position with block_size - 1, so the query block
+# (num-speculative-tokens + 1) must be a power of two and 4 draft tokens (block 5) are
+# refused at startup. Valid depths include 3 (block 4) and 7 (block 8, the trained
+# length): 3 favours chat latency, while 7 favours code generation and prefill decoding.
+server:
+  host: 0.0.0.0
+  port: 8000
+  kernels: libgfx1030,libavx,spechub
+  api-key-env: RADIANCE_API_KEY
+  log: info
+
+memory:
+  gpu-headroom-mib: 256
+
+models:
+  qwen4-35b-a3b-iq4r-v4-df2:
+    model: /models/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    placement: expert_tiered
+    host-pool-mib: 20480
+    ngram-placement: disk
+    kv-cache-dtype: i8
+    max-model-len: 4096
+    max-num-seqs: 1
+    num-speculative-tokens: 3
+    vision-tower-placement: ram
+    # Optional decode-hot profiling and pinning; both need a profile file from a first run
+    # with expert-stats (a writable path mounted into the container, e.g. /bench).
+    # expert-stats: /bench/qwen4-df2.eprof
+    # expert-profile: /models/qwen4-df2.eprof
+    # expert-pin-top: 0.35
