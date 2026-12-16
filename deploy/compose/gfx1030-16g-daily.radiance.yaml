@@ -1,0 +1,73 @@
+# A single-model daily configuration for Qwen4-35B-A3B IQ4R-V4 DFlash2 on one 16 GB Radeon
+# RX 6900 XT (gfx1030, 15.98 GiB VRAM). An entry's name under `models:` is the model id a
+# request gives; its `model:` is a file under /models, where the container mounts the model.
+#
+#   RADIANCE_API_KEY=x radiance --config gfx1030-16g-daily.radiance.yaml --check
+#
+# validates it and serves nothing (the key's variable has to be set).
+#
+# Chosen over Qwen4-35B-A3B IQ3R-V4 + MTP u2 in an interleaved head-to-head (2 rounds each,
+# identical Podman flags, io_uring active via the P1 seccomp profile, expert-pin-top 0.35 on
+# each contender's own profile): IQ4R nearly halves mean KL against BF16 (-47%, 0.02611 vs
+# 0.04924; top-1 agreement 94.03% vs 92.41%, PPL +0.38% vs +1.03%; Python-code KL 0.00682
+# vs 0.01461). Decode mean was 15.0% lower than IQ3R+MTP in clean round 1 (114.95 vs 135.26
+# tok/s; round 2 was 30.2% lower under shared-desktop load, 82.84 vs 118.60 tok/s).
+# On code (512 tokens), DFlash2 accepted 346/492 drafts (70.3%) in 165 steps (~3.10 tok/step)
+# vs MTP 305/408 (74.8%) in 205 steps (306/410 in 206 steps on one run; ~2.49 tok/step):
+# fewer steps with DFlash2's block-4 drafter despite the lower per-token acceptance rate.
+# Prefill #1 measured 3276 vs 3356 tok/s in round 1.
+#
+# Written for a host whose desktop and driver hold 1.9-2.5 GiB of the card in the P3 runs
+# (2.6-4.6 GiB measured in the earlier P2 runs):
+# - gpu-headroom-mib: 256 targets a reserve of ~345 MiB (256 MiB headroom plus ~89 MiB kept
+#   for the step staging and for what is built on first use); the card actually settled at
+#   722.70 MiB free in round 1 and 714.15 MiB free in round 2.
+# - vision-tower-placement: ram moves the 852 MiB encoder towers to pinned host RAM (the
+#   970 MiB token embedding is already in host RAM), giving their VRAM to the experts.
+# - host-pool-mib: 20480 pins the spilled experts and the towers in host memory; the card's
+#   3.20 GiB of static weights and 8.42–9.07 GiB expert budget held 3547 pinned (34.6%) +
+#   2143-2582 dynamic slab experts = 5690-6129 of the 10240 routed experts (~56-60%
+#   resident) in the head-to-head, with the rest read over the link from the host pool.
+# - ngram-placement: disk keeps the 19.07 GiB n-gram table mapped from the model container,
+#   and kv-cache-dtype: i8 with max-model-len: 4096 keeps the KV pool at ~177 MiB.
+#
+# Decode-hot residency pinning is optional and needs a decode profile recorded by a first
+# run with `expert-stats:` set to a writable mounted path (it is written every 30 s and at
+# graceful shutdown; allow the stop time to drain, e.g. `podman stop -t 120`), then copied
+# under /models. Point `expert-profile:` at that radiance-expert-stats JSON and set
+# `expert-pin-top: 0.35` to keep the hottest 35% of routed experts resident and unmovable.
+# At 0.35 the hot set had 0 experts without a VRAM slot and 2143-2582 dynamic slab slots
+# remained. Earlier tuning at an emulated ~4.2 GiB held measured 113.21 tok/s mean for 0.35
+# (1097 dynamic slab slots) against 111.20 tok/s for 0.40 (485 dynamic slab slots).
+#
+# DFlash2's convolution masks the block position with block_size - 1, so the query block
+# (num-speculative-tokens + 1) must be a power of two and 4 draft tokens (block 5) are
+# refused at startup. Valid depths include 3 (block 4) and 7 (block 8, the trained
+# length): 3 favours chat latency, while 7 favours code generation and prefill decoding.
+server:
+  host: 0.0.0.0
+  port: 8000
+  kernels: libgfx1030,libavx,spechub
+  api-key-env: RADIANCE_API_KEY
+  log: info
+
+memory:
+  gpu-headroom-mib: 256
+
+models:
+  qwen4-35b-a3b-iq4r-v4-df2:
+    model: /models/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    placement: expert_tiered
+    host-pool-mib: 20480
+    ngram-placement: disk
+    kv-cache-dtype: i8
+    max-model-len: 4096
+    max-num-seqs: 1
+    num-speculative-tokens: 3
+    vision-tower-placement: ram
+    # Optional decode-hot profiling and pinning: record a first run with expert-stats at a
+    # writable mounted path, copy the resulting radiance-expert-stats JSON under /models,
+    # then uncomment these two.
+    # expert-profile: /models/qwen4-df2.eprof
+    # expert-pin-top: 0.35
