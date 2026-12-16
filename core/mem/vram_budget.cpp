@@ -23,6 +23,21 @@ int64_t to_mib_up(int64_t bytes) { return bytes > 0 ? (bytes + kMiB - 1) / kMiB 
  * has come in 4 MiB below what the driver later held, leaving the first kernel launches short of
  * headroom. Four times that, charged before anything is split. */
 constexpr int64_t kDriverDrift = 16 * kMiB;
+
+/* Conservative driver-backed queue footprint for a card whose probe could not measure a fresh
+ * queue: the fleet's kQueueBytes (41 MiB; core/fleet/fleet.cpp), above the ~33 MiB an R9700
+ * measures per queue. */
+constexpr int64_t kConservativeQueueBytes = 41 * kMiB;
+
+/* The queue bytes a rank is charged: the queues it opens after `free` was read, plus the resident
+ * queue scratch. Queues the backend already holds idle were counted in `already held` and its next
+ * streams take them before opening new ones. */
+int charged_queues(const VramFacts& f) {
+    return std::max(0, f.n_queues - std::max(0, f.idle_queues));
+}
+int64_t queues_bytes(const VramFacts& f) {
+    return (int64_t)charged_queues(f) * f.queue_bytes + f.queue_scratch;
+}
 }  /* namespace */
 
 /* One buffer of the prefill staging ring: a layer's share of the experts left off the card
@@ -96,16 +111,21 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     b.capacity   = per_rank[0].capacity;
     int64_t freeb = per_rank[0].free;
     int64_t layer_max = 0, kv_one = 0;
+    bool have_rank = false;
     for (const VramFacts& f : per_rank) {
         b.capacity   = std::min(b.capacity, f.capacity);
         freeb        = std::min(freeb, f.free);
         b.arena      = std::max(b.arena, f.arena);
         b.staging    = std::max(b.staging, f.staging);
         b.prefetch   = std::max(b.prefetch, f.prefetch);
-        if ((int64_t)f.n_queues * f.queue_bytes + f.queue_scratch > b.queues) {
-            b.queues      = (int64_t)f.n_queues * f.queue_bytes + f.queue_scratch;
+        if (!have_rank || queues_bytes(f) > b.queues) {
+            have_rank     = true;
+            b.queues      = queues_bytes(f);
             b.n_queues    = f.n_queues;
+            b.idle_queues = std::min(std::max(0, f.idle_queues), std::max(0, f.n_queues));
             b.queue_bytes = f.queue_bytes;
+            b.queue_bytes_measured = f.queue_bytes_measured;
+            b.queue_scratch = f.queue_scratch;
         }
         b.kv_ceiling = std::max(b.kv_ceiling, f.kv_ceiling);
         b.kv_fixed   = std::max(b.kv_fixed, f.kv_fixed);
@@ -215,6 +235,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     b.drift = kDriverDrift;
     b.claimable = b.capacity - (b.already_held + b.drift + b.headroom + b.arena + b.staging +
                                 b.queues + b.prefetch + b.host_pinned);
+    const char* queue_kind = b.queue_bytes_measured ? "measured" : "conservative fallback";
 
     if (b.claimable < 0) {
         const char* how = cfg.gpu_memory_mib > 0
@@ -238,15 +259,15 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
             "  --gpu-headroom-mib %10s\n"
             "  activation arena   %10s   (buffer plan + kernel scratch)\n"
             "  step staging       %10s   (block tables, media and KV tier staging)\n"
-            "  hardware queues    %10s   (%d at %s each, measured, + resident queue scratch)\n"
+            "  hardware queues    %10s   (%d new at %s each, %s, + resident queue scratch)\n"
             "  expert prefetch    %10s   (its ring of expert units and buffers)\n"
             "  ------------------------------\n"
             "  short by           %10s\n"
             "%s",
             humanb(b.capacity).c_str(), humanb(b.already_held).c_str(), humanb(b.drift).c_str(),
             humanb(b.headroom).c_str(), humanb(b.arena).c_str(), humanb(b.staging).c_str(),
-            humanb(b.queues).c_str(), b.n_queues, humanb(b.queue_bytes).c_str(),
-            humanb(b.prefetch).c_str(), humanb(-b.claimable).c_str(), how);
+            humanb(b.queues).c_str(), b.n_queues - b.idle_queues, humanb(b.queue_bytes).c_str(),
+            queue_kind, humanb(b.prefetch).c_str(), humanb(-b.claimable).c_str(), how);
         if (*kld_hint) b.report += kld_hint;
         if (log) RAD_ERR("%s", b.report.c_str());
         if (out) *out = b;
@@ -432,6 +453,16 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     const int64_t unclaimed = b.capacity - b.already_held - b.drift - b.arena - b.staging - b.queues -
                               b.prefetch - b.host_pinned - b.stage - granted;
     const double  ela       = b.elastic > 0 ? (double)b.elastic : 1.0;
+    const int new_queues = std::max(0, b.n_queues - b.idle_queues);
+    const std::string queue_note =
+        b.idle_queues > 0
+            ? fmt("%d new of %d a card at %s each, %s (the engine's streams reuse %d idle "
+                  "already held), + %s resident queue scratch",
+                  new_queues, b.n_queues, humanb(b.queue_bytes).c_str(), queue_kind, b.idle_queues,
+                  humanb(b.queue_scratch).c_str())
+            : fmt("%d a card at %s each, %s: the engine's streams, + %s resident queue scratch",
+                  new_queues, humanb(b.queue_bytes).c_str(), queue_kind,
+                  humanb(b.queue_scratch).c_str());
     const std::string cap_line = claimed
         ? fmt("  fleet claim        %10s   (of %s card total; flex grows into free VRAM)\n",
               humanb(b.capacity).c_str(), humanb(phys_cap).c_str())
@@ -444,7 +475,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         "  activation arena   %10s   computed from the buffer plan\n"
         "  step staging       %10s   the step batch's block tables and media staging, and the\n"
         "                                  KV tiers' copy staging\n"
-        "  hardware queues    %10s   %d a card at %s each, measured: the engine's streams\n"
+        "  hardware queues    %10s   %s\n"
         "  expert prefetch    %10s   the next-layer prefetch's ring of expert units and buffers\n"
         "  %-18s %10s   %s\n"
         "  ------------------------------\n"
@@ -463,7 +494,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         "                                  could not place\n",
         cap_line.c_str(), humanb(b.already_held).c_str(), humanb(b.drift).c_str(),
         humanb(b.arena).c_str(), humanb(b.staging).c_str(),
-        humanb(b.queues).c_str(), b.n_queues, humanb(b.queue_bytes).c_str(), humanb(b.prefetch).c_str(),
+        humanb(b.queues).c_str(), queue_note.c_str(), humanb(b.prefetch).c_str(),
         shared ? "left to the host" : cfg.card_headroom_mib.empty()
             ? "--gpu-headroom-mib" : "card headroom (maximum)", humanb(b.headroom).c_str(),
         shared ? "integrated graphics: this memory is the host's"
@@ -608,7 +639,7 @@ void vram_budget_need(const std::vector<VramFacts>& per_rank, int64_t* need, int
         arena = std::max(arena, f.arena);
         staging = std::max(staging, f.staging);
         prefetch = std::max(prefetch, f.prefetch);
-        queues = std::max(queues, (int64_t)f.n_queues * f.queue_bytes + f.queue_scratch);
+        queues = std::max(queues, queues_bytes(f));
         statics = std::max(statics, f.statics);
         floor = std::max(floor, f.expert_floor);
         kv_one = std::max(kv_one, f.kv_one);
@@ -620,6 +651,30 @@ void vram_budget_need(const std::vector<VramFacts>& per_rank, int64_t* need, int
     /* MiB of rounding on each pool, as resolve() rounds them up out of the claim. */
     *need = fixed + std::min(floor, experts) + kv_one + 2 * kMiB;
     *want = fixed + experts + std::max(kv_ceiling, kv_one) + 2 * kMiB;
+}
+
+int vram_budget_idle_credit(int n_queues, int idle_queues, bool exclusive) {
+    if (!exclusive) return 0;
+    return std::min(std::max(n_queues, 0), std::max(idle_queues, 0));
+}
+
+int64_t vram_budget_queue_bytes(int64_t measured, bool fresh, int64_t* cached, bool card,
+                                bool* measured_out) {
+    if (!card) {
+        if (measured_out) *measured_out = true;
+        return std::max<int64_t>(measured, 0);
+    }
+    if (cached && *cached > 0) {
+        if (measured_out) *measured_out = true;
+        return *cached;
+    }
+    if (fresh && measured > 0) {
+        if (cached) *cached = measured;
+        if (measured_out) *measured_out = true;
+        return measured;
+    }
+    if (measured_out) *measured_out = false;
+    return kConservativeQueueBytes;
 }
 
 bool vram_budget_host_pool_split(const std::vector<int64_t>& overflow_mib, int64_t total_host_mib,

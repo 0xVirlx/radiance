@@ -1261,6 +1261,10 @@ private:
      * checked against both. */
     int64_t  late_step_bytes_ = 0;
     int64_t  late_lazy_bytes_ = 0;
+    /* VramBudget::unusable from the resolved split: elastic neither pool could address because
+     * both were at their ceiling. Zero when the split left no such remainder, so start()'s final
+     * VRAM check does not blame it for lazy/first-use reservations. */
+    int64_t  vram_unusable_bytes_ = 0;
     /* Linear-state snapshot store: pinned host memory (or NVMe sparse file with a 2-slot pinned
      * staging ring when --checkpoint-dir is set), --checkpoint-slots slots, each holding every
      * rank's shard of one snapshot (KVManager::set_checkpoint_store). Off the card because no

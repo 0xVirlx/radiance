@@ -847,6 +847,265 @@ TEST(resident_queue_scratch_is_charged_with_the_hardware_queues) {
     CHECK_EQ(want1 - want0, 160LL << 20);
 }
 
+/* Queues the backend keeps idle are already counted in `already held` (the free reading was taken
+ * with them open), and the engine's next streams take them before creating new ones: only the
+ * difference is charged, while resident scratch stays charged with them. */
+TEST(idle_queues_already_held_are_not_charged_twice) {
+    Config c = derive_config();
+    VramFacts f = card_facts();
+    f.staging    = 98LL << 20;
+    f.statics    = 2LL << 30;
+    f.experts    = 200LL << 30;
+    f.kv_ceiling = 100LL << 30;
+    f.n_queues    = 4;
+    f.queue_bytes = 33LL << 20;
+    f.queue_scratch = 160LL << 20;
+    VramFacts g = f;
+    g.idle_queues = 2;
+    VramBudget b0, b1;
+    Config c0 = c, c1 = c;
+    CHECK_OK(vram_budget_resolve(c0, { f }, &b0));
+    CHECK_OK(vram_budget_resolve(c1, { g }, &b1));
+    CHECK_EQ(b0.queues, (4LL * (33LL << 20)) + (160LL << 20));
+    CHECK_EQ(b1.queues, (2LL * (33LL << 20)) + (160LL << 20));
+    CHECK_EQ(b1.claimable, b0.claimable + 2LL * (33LL << 20));
+    CHECK(b1.report.find("hardware queues") != std::string::npos);
+    CHECK(b1.report.find("resident queue scratch") != std::string::npos);
+
+    /* More idle queues than the engine needs never make the charge negative, and scratch stays. */
+    f.idle_queues = 9;
+    VramBudget b2;
+    Config c2 = c;
+    CHECK_OK(vram_budget_resolve(c2, { f }, &b2));
+    CHECK_EQ(b2.queues, 160LL << 20);
+
+    /* The fleet ask counts the incremental queues too. */
+    int64_t need0 = 0, want0 = 0, need1 = 0, want1 = 0;
+    f.idle_queues = 0;
+    vram_budget_need({ f }, &need0, &want0);
+    f.idle_queues = 2;
+    vram_budget_need({ f }, &need1, &want1);
+    CHECK_EQ(need0 - need1, 2LL * (33LL << 20));
+    CHECK_EQ(want0 - want1, 2LL * (33LL << 20));
+}
+
+/* A warm reusable pool can hand both probe streams existing queues, measuring 0 or a small
+ * concurrent-allocation delta even though newly needed queues will be opened, and a concurrent
+ * fleet allocation may return or take a queue before a later probe runs: once a card has a
+ * positive queue measurement it is authoritative and never overwritten. Fall back to the
+ * conservative figure only when none is known yet, and keep the host backend's measured 0. */
+TEST(a_warm_pool_probe_keeps_a_positive_queue_measurement) {
+    int64_t cached = 0;
+    bool measured_flag = false;
+    const int64_t fallback = vram_budget_queue_bytes(0, true, &cached, true, &measured_flag);
+    CHECK_EQ(fallback, 41LL << 20);
+    CHECK_EQ(cached, 0LL);   /* the conservative fallback is not cached as a measurement */
+    CHECK(!measured_flag);
+    CHECK_EQ(vram_budget_queue_bytes(-1, true, &cached, true, &measured_flag), fallback);
+    CHECK(!measured_flag);
+
+    /* An unverified fleet probe with an empty cache (a concurrent allocation or queue return may
+     * have shifted the delta) must not populate the cache and keeps the conservative fallback. */
+    int64_t fleet_cached = 0;
+    CHECK_EQ(vram_budget_queue_bytes(4LL << 20, false, &fleet_cached, true, &measured_flag), fallback);
+    CHECK_EQ(fleet_cached, 0LL);
+    CHECK(!measured_flag);
+    CHECK_EQ(vram_budget_queue_bytes(0, false, &fleet_cached, true, &measured_flag), fallback);
+    CHECK_EQ(fleet_cached, 0LL);
+    CHECK(!measured_flag);
+
+    const int64_t measured = 33LL << 20;
+    CHECK_EQ(vram_budget_queue_bytes(measured, true, &cached, true, &measured_flag), measured);
+    CHECK_EQ(cached, measured);
+    CHECK(measured_flag);
+    measured_flag = false;
+    CHECK_EQ(vram_budget_queue_bytes(0, true, &cached, true, &measured_flag), 33LL << 20);
+    CHECK(measured_flag);
+    CHECK_EQ(vram_budget_queue_bytes(-5, true, &cached, true, &measured_flag), measured);
+    CHECK(measured_flag);
+
+    /* A positive delta from a probe that reused idle queues must not overwrite the cache. */
+    const int64_t noise = 4LL << 20;
+    measured_flag = false;
+    CHECK_EQ(vram_budget_queue_bytes(noise, false, &cached, true, &measured_flag), measured);
+    CHECK_EQ(cached, measured);
+    CHECK(measured_flag);
+
+    /* A populated cache survives even a fresh probe reporting a smaller concurrent-allocation
+     * delta, and is never replaced by a different measurement. */
+    CHECK_EQ(vram_budget_queue_bytes(noise, true, &cached, true), measured);
+    CHECK_EQ(cached, measured);
+    const int64_t newer = 41LL << 20;
+    CHECK_EQ(vram_budget_queue_bytes(newer, true, &cached, true), measured);
+    CHECK_EQ(cached, measured);
+
+    int64_t host = 0;
+    bool host_measured = false;
+    CHECK_EQ(vram_budget_queue_bytes(0, false, &host, false, &host_measured), 0LL);
+    CHECK_EQ(host, 0LL);
+    CHECK(host_measured);
+}
+
+/* An idle queue count is a snapshot, not a reservation: concurrent fleet loads could credit the
+ * same queues and fleet trims could close them before startup, so a fleet engine conservatively
+ * keeps the discount at 0 and charges every queue. */
+TEST(a_fleet_engine_conservatively_charges_every_queue) {
+    CHECK_EQ(vram_budget_idle_credit(4, 2, true), 2);
+    CHECK_EQ(vram_budget_idle_credit(4, 2, false), 0);
+    CHECK_EQ(vram_budget_idle_credit(2, 9, true), 2);
+    CHECK_EQ(vram_budget_idle_credit(4, -1, true), 0);
+
+    VramFacts f = card_facts();
+    f.staging       = 98LL << 20;
+    f.statics       = 2LL << 30;
+    f.experts       = 200LL << 30;
+    f.kv_ceiling    = 100LL << 30;
+    f.n_queues      = 4;
+    f.queue_bytes   = 33LL << 20;
+    f.queue_scratch = 160LL << 20;
+    f.idle_queues   = vram_budget_idle_credit(f.n_queues, 2, false);
+    Config c = derive_config();
+    VramBudget b;
+    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    CHECK_EQ(b.idle_queues, 0);
+    CHECK_EQ(b.queues, 4LL * (33LL << 20) + (160LL << 20));
+
+    /* The fleet's ask carries the same conservative charge. */
+    int64_t need_idle = 0, want_idle = 0, need_fleet = 0, want_fleet = 0;
+    f.idle_queues = 2;
+    vram_budget_need({ f }, &need_idle, &want_idle);
+    f.idle_queues = vram_budget_idle_credit(f.n_queues, 2, false);
+    vram_budget_need({ f }, &need_fleet, &want_fleet);
+    CHECK_EQ(need_fleet - need_idle, 2LL * (33LL << 20));
+    CHECK_EQ(want_fleet - want_idle, 2LL * (33LL << 20));
+}
+
+/* The budget report distinguishes measured/cached queue bytes from the conservative fallback used
+ * when a fleet engine or a populated cache skips probing. */
+TEST(queue_report_labels_measured_and_conservative_fallback) {
+    auto hw_queue_line = [](const std::string& report) {
+        const size_t pos = report.find("hardware queues");
+        if (pos == std::string::npos) return std::string();
+        return report.substr(pos, report.find('\n', pos) - pos);
+    };
+
+    Config c = derive_config();
+    VramFacts f = card_facts();
+    f.staging       = 16LL << 20;
+    f.statics       = 1LL << 30;
+    f.experts       = 20LL << 30;
+    f.kv_ceiling    = 10LL << 30;
+    f.n_queues      = 2;
+    f.queue_bytes   = 41LL << 20;
+    f.queue_bytes_measured = false;
+
+    VramBudget b;
+    Config c1 = c;
+    CHECK_OK(vram_budget_resolve(c1, { f }, &b));
+    CHECK(hw_queue_line(b.report).find("conservative fallback") != std::string::npos);
+    CHECK(hw_queue_line(b.report).find("measured") == std::string::npos);
+
+    f.queue_bytes_measured = true;
+    Config c2 = c;
+    CHECK_OK(vram_budget_resolve(c2, { f }, &b));
+    CHECK(hw_queue_line(b.report).find("measured") != std::string::npos);
+    CHECK(hw_queue_line(b.report).find("conservative fallback") == std::string::npos);
+
+    /* The fixed-cost refusal report labels it the same way. */
+    VramFacts short_one = card_facts(1, 0, 0);
+    short_one.staging = 2LL << 30;
+    short_one.n_queues = 2;
+    short_one.queue_bytes = 41LL << 20;
+    short_one.queue_bytes_measured = false;
+    VramBudget r;
+    Config c3 = c;
+    CHECK(vram_budget_trial(c3, { short_one }, &r) < 0);
+    CHECK(hw_queue_line(r.report).find("conservative fallback") != std::string::npos);
+    CHECK(hw_queue_line(r.report).find("measured") == std::string::npos);
+    short_one.queue_bytes_measured = true;
+    CHECK(vram_budget_trial(c3, { short_one }, &r) < 0);
+    CHECK(hw_queue_line(r.report).find("measured") != std::string::npos);
+    CHECK(hw_queue_line(r.report).find("conservative fallback") == std::string::npos);
+}
+
+/* All queues idle with no resident scratch charges zero queue bytes, but the first rank must
+ * still populate the report's queue metadata so a measured queue is not relabeled conservative. */
+TEST(zero_queue_charge_still_reports_measured_queue_metadata) {
+    auto hw_queue_line = [](const std::string& report) {
+        const size_t pos = report.find("hardware queues");
+        if (pos == std::string::npos) return std::string();
+        return report.substr(pos, report.find('\n', pos) - pos);
+    };
+
+    Config c = derive_config();
+    VramFacts f = card_facts();
+    f.staging       = 16LL << 20;
+    f.statics       = 1LL << 30;
+    f.experts       = 20LL << 30;
+    f.kv_ceiling    = 10LL << 30;
+    f.n_queues      = 3;
+    f.idle_queues   = 3;
+    f.queue_bytes   = 33LL << 20;
+    f.queue_scratch = 0;
+    f.queue_bytes_measured = true;
+
+    VramBudget b;
+    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    CHECK_EQ(b.queues, 0LL);
+    CHECK_EQ(b.n_queues, 3);
+    CHECK_EQ(b.idle_queues, 3);
+    CHECK_EQ(b.queue_bytes, 33LL << 20);
+    CHECK_EQ(b.queue_scratch, 0LL);
+    CHECK(b.queue_bytes_measured);
+    CHECK(hw_queue_line(b.report).find("measured") != std::string::npos);
+    CHECK(hw_queue_line(b.report).find("conservative fallback") == std::string::npos);
+    CHECK(b.report.find("0 new of 3") != std::string::npos);
+}
+
+/* Heterogeneous cards: the smallest capacity and free figure bind the split, while the queue term
+ * comes from the rank that needs the most new queues, keeping that card's queue size, idle credit
+ * and resident scratch together. */
+TEST(heterogeneous_cards_keep_the_worst_queue_charge_together) {
+    VramFacts small = card_facts(16);
+    small.staging       = 16LL << 20;
+    small.statics       = 1LL << 30;
+    small.experts       = 20LL << 30;
+    small.kv_ceiling    = 10LL << 30;
+    small.n_queues      = 3;
+    small.queue_bytes   = 33LL << 20;
+    small.queue_scratch = 160LL << 20;
+    small.idle_queues   = vram_budget_idle_credit(small.n_queues, 1, true);
+
+    VramFacts big = card_facts(32);
+    big.staging       = 16LL << 20;
+    big.statics       = 1LL << 30;
+    big.experts       = 20LL << 30;
+    big.kv_ceiling    = 10LL << 30;
+    big.n_queues      = 4;
+    big.queue_bytes   = 41LL << 20;
+    big.queue_scratch = 256LL << 20;
+    big.idle_queues   = vram_budget_idle_credit(big.n_queues, 2, true);
+
+    CHECK_EQ(small.idle_queues, 1);
+    CHECK_EQ(big.idle_queues, 2);
+    Config c = derive_config();
+    VramBudget b;
+    CHECK_OK(vram_budget_resolve(c, { small, big }, &b));
+    CHECK_EQ(b.capacity, small.capacity);
+    CHECK_EQ(b.queues, 2LL * (41LL << 20) + (256LL << 20));
+    CHECK_EQ(b.n_queues, 4);
+    CHECK_EQ(b.idle_queues, 2);
+    CHECK_EQ(b.queue_bytes, 41LL << 20);
+    CHECK_EQ(b.queue_scratch, 256LL << 20);
+    CHECK(b.report.find("2 new of 4") != std::string::npos);
+
+    int64_t need = 0, want = 0, need_big = 0, want_big = 0;
+    vram_budget_need({ small, big }, &need, &want);
+    vram_budget_need({ big }, &need_big, &want_big);
+    CHECK_EQ(need, need_big);
+    CHECK_EQ(want, want_big);
+}
+
 TEST(the_smallest_card_binds_and_a_short_one_refuses_by_name) {
     Config c = derive_config();
 
