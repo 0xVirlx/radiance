@@ -237,26 +237,43 @@ prove the card was idle, only that the engine counted nothing on it. The arena f
 paid in the idle cell before it, and this request's own counters are indistinguishable from its
 neighbours'.
 
-**Verdict: requires bench, and it does not reopen F11.** By code the hypothesis is possible on
-this host and cannot be dismissed: the range is not locked, no `mlockall` backs it, and the mirror
-does not pin. By code it is also not established: nothing in the record shows the pool moving to
-swap. The warning is in all nine runs and all 112 arms, 108 of them with no stall, so it cannot be
-what selects an arm; three of the four stalls of this class are in the *base* image, which does not
-carry `b8904ea4`, so the change is not a necessary cause -- and the fourth is no more proof of it
-than the third is. The swap figures those logs carry are boot-time snapshots (from `/proc/meminfo`,
-via the engine's sysinfo), not a witness of the stall: 1.22 GiB at 00:39 and 1.41 GiB at 01:11,
-01:12, 01:14 and 01:15, the same level either side of the stall's run, on a host reporting 21 GiB
-of available memory with an unlimited cgroup. A reclaim needs pressure nothing here records, and a
-round trip out to swap and back would leave that level as it is, so those readings bound the
-session without settling the minute.
+**The hypothesis was possible, and it was possible to look.** The range is not locked, no
+`mlockall` backs it, and the mirror does not pin, so by code the pool could have moved to swap.
+By code it was never established either: nothing in the record showed the pool moving, the warning
+is in all nine runs and all 112 arms with 108 of them never stalling, three of the four stalls of
+this class are in the *base* image that does not carry `b8904ea4`, and the swap figures those logs
+carry are boot-time `/proc/meminfo` snapshots (1.22 GiB at 00:39, 1.41 GiB at 01:11, 01:12, 01:14
+and 01:15), the same level either side of the stall's run. A reclaim needs pressure, and a round
+trip out to swap and back leaves that level where it was.
 
-The measurement that would close it is one run, parked because it needs a card. Boot with the
-limit raised and confirm the lock took (`VmLck` near 21.78 GiB in `/proc/<pid>/status`, no refusal
-in the log); then, in a second boot with the limit left at 8 MiB, sample the pool's own mapping in
-`/proc/<pid>/smaps` (`Swap:` on that range, not the system total) and `/proc/vmstat`
-`pswpin`/`pswpout` every 250 ms across the 3 s idle of the same cell, with a `/proc/<pid>/smaps_rollup`
-before and after. A `Swap:` that grows on that range while the stall happens, and never grows in
-the locked boot, is the pool; a flat `Swap:` with the stall still there is not this -- and `pswpin`
-alone cannot say which mapping moved. Until that run exists, F11 stands closed on its mechanism --
-counted bytes and the idle window, not the timing delta -- and no number in it moves.
+**Verdict: no pool swap under boot B, and the outlier is still unexplained. F11 is not reopened,
+no rooted boot is owed.** `bench/f14-memlock/` watched the range itself -- the one the engine's own
+warning names, `the pinned range 0x... (21.78 GiB)`, resolved to the VMA at that address -- in four
+boots with `RLIMIT_MEMLOCK` left at 8 MiB and no root anywhere in the phase, 1178 samples at 250 ms
+over 11 `short_a.B` cells. `Swap:` on that range is 0.00 MiB in every sample and `Rss` is 22303.0
+MiB against a `Size` of 22303.0 MiB, first sample to last; the host wrote **no page at all** to swap
+while the boots ran (`/proc/vmstat` `pswpout` +0 in all four). Within those boots a swap-in of this
+range was therefore impossible and not merely unsampled: nothing left RAM for it to come back from.
+`pswpin` did move -- +1614, +215, +2, +9 -- while `pswpout` stayed at +0 and `SwapFree` rose or held,
+so those pages came from swap written before the boot and belonged to other mappings; that is the
+`pswpin` caveat demonstrated rather than argued, the counter moving and naming no mapping. The
+engine's major-fault count, process-wide and therefore only a bound, is +1 in the whole phase (b1's
+warmup). Boot B is what the log says it is: `memlock 8.00 MiB`, the same refusal, `VmLck` 5.566 MiB
+at the start of every boot and 5.574 at the end, none of it this range.
+
+The decisive half of the test was flat `Swap:` *while the stall happens*. The stall did not recur:
+11 cells at 100.6-141.2 ms, no 260 ms of nothing. F14 therefore establishes nothing about the
+outlier itself -- that arm was never sampled and cannot be reconstructed, and in principle a page of
+the range could have left RAM hours before it ran -- so the pool is left **unsupported, not
+excluded**, and nothing above turns into a cause. F11 stays closed on its mechanism, counted bytes
+and the idle window, and no number in it moves. The root boot the earlier note wanted (limit raised,
+`VmLck` near 21.78 GiB, no refusal in the log) was gated on `Swap:` growing first; it did not grow,
+so root was not asked for and the host was not touched. If the outlier recurs, the same three
+witnesses on the same range -- `Swap:`, `Rss` against `Size`, and `majflt` -- settle it in one run
+without a second phase.
+
+One caveat for whoever repeats this: podman reads `--ulimit memlock=8:8` as **8 bytes** -- that boot
+logs a 4 KiB range and `memlock 8 B`, and its files are kept in the phase directory as
+`b1-ulimit-bytes-*` -- so the limit has to be given in bytes (`8388608:8388608`) to reproduce the
+inherited 8 MiB. The phase's SUMMARY lists the sampler's own limits for reuse.
 

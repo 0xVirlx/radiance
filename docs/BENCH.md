@@ -104,6 +104,7 @@ Times are the host's local clock (CET), as the mtimes of the files each phase wr
 | `f7-pair2` | 12-17 23:30 | main vs `base-r1`, one sequential AB | `SUMMARY.txt` (confounded by 5.2 GiB of desktop VRAM) |
 | `f8-pair2` | 12-17 23:41 | main vs `base-r1`, six balanced AB/BA pairs, watchdog on | `SUMMARY.txt` |
 | `f11-arena-idle` | 12-18 00:39 | The activation arena's loan and idle fill, nine runs over two builds and a base image | `SUMMARY.txt`; `base-gate` excluded, see above |
+| `f14-memlock` | 12-18 02:09 | Does the 21.78 GiB host pool the engine could not `mlock2` move to swap across F11's idle cell? Boot B only, no root | `SUMMARY.txt`; verdict in `IMPLEMENTATION.md` |
 
 ## Writing a new phase
 

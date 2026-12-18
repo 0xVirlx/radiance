@@ -1,0 +1,2 @@
+Dec 18 02:08:51 optimus kernel: overlayfs: upper fs does not support file handles, falling back to index=off.
+Dec 18 02:08:51 optimus kernel: overlayfs: fs on '/home/vicio/.local/share/containers/storage/overlay/8c0a538dcd4ea2abb6e49dcb41228a5d535e182508496961bdca6fcf7cb6cde5/diff' does not support file handles, falling back to xino=off.

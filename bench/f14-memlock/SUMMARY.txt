@@ -1,0 +1,131 @@
+F14 memlock: no pool swap under boot B; F11's outlier stays unexplained
+=======================================================================
+
+VERDICT
+-------
+No pool swap was observed. F11's outlier is not explained by this phase and F11's status does not
+change; the pool is left unsupported, not excluded. The decision rule for the phase was "flat
+`Swap:` *and the stall still there*", and the stall did not recur: 11 `short_a.B` cells at
+100.6-141.2 ms, against 383.94 ms in F11's outlier. The causal half of the test therefore could not
+run, and the root boot that would have followed it -- a `LimitMEMLOCK=infinity` drop-in on
+`user@1000.service` -- stays unasked for: it was gated on `Swap:` growing first, and it did not.
+Nothing on the host was touched.
+
+What the phase does establish, in four boots with the limit left at 8 MiB: the 21.78 GiB range the
+engine could not `mlock2` was fully resident at every one of 1178 samples (`Swap:` 0.00 MiB, `Rss`
+equal to `Size`, 22303.0 MiB, from the first sample to the last), and the host wrote **no page at
+all** to swap while the boots ran (`/proc/vmstat` `pswpout` +0 in all four). Within those boots a
+swap-in of this range was therefore impossible, not merely unsampled: nothing left RAM for it to
+come back from. `pswpin` did move (+1614, +215, +2, +9) while `pswpout` stayed at +0 and `SwapFree`
+rose or held -- swap activity of other mappings, naming none of them, which is exactly what that
+counter cannot do on its own.
+
+What it does not establish: that F11's own outlier was not a swap-in of a page that had left RAM
+before that arm ran. That arm was never sampled and cannot be reconstructed now. The pool is
+unsupported; it is not excluded.
+
+VERDICT TEXT AS THE RECORD PUTS IT: docs/IMPLEMENTATION.md, "The pinned host pool, RLIMIT_MEMLOCK,
+and the one stall nobody measured".
+
+WHAT WAS ASKED AND WHAT WAS RUN
+-------------------------------
+F13 parked one measurement: boot B (limit 8 MiB, no root), the same `short_a.B` cell as
+`bench/f11-arena-idle/`, sampling the pool range's own `Swap:` in `/proc/<pid>/smaps` every 250 ms
+across the 3 s idle, plus `/proc/vmstat` `pswpin`/`pswpout` and a `smaps_rollup` before and after.
+This phase does that and adds, without changing the cell, `/proc/<pid>/stat` minflt/majflt and the
+host's swap levels per sample.
+
+  script   bench-f14.py    bench-f11.py plus the pool sampler: same prompts, same four
+                           scenarios in the same order, same per-request /stats deltas
+  sampler  poolwatch.py    resolves the range from the engine's own warning line, reads the VMA
+                           at that address, samples it at 250 ms, and tags every sample with
+                           the phase it was taken in
+  config   config.yaml     F11's config, identical except for its comment header
+  driver   run-f14.sh, drive-f14.sh   one container at a time, watchdog armed before the first
+                           request of every boot, no desktop application opened or closed
+
+The range is not assumed: `poolwatch.Pool` parses `the pinned range 0x... (21.78 GiB)` out of the
+container log and finds the VMA containing that address. All four boots resolved it from the log
+(`source: log`); the `largest-anonymous-mapping` fallback was never used. The VMA's `Size` is
+22303.0 MiB = 21.7803 GiB, i.e. the whole range the warning prints rounded to two decimals: had the
+kernel split it, this VMA would be smaller than the named range. (The one 4 KiB-budget boot below
+is what happens when the address cannot be resolved.)
+
+BOOT B, AS THE ENGINE SAW IT (b<N>-sysinfo.txt, b<N>-image-labels.json)
+-----------------------------------------------------------------------
+  image      localhost/radiance:gfx1030-f11-p2; every `b<N>-image-labels.json` carries
+             `org.opencontainers.image.revision=f11-p2v2`. Reproducible, not quoted from a run:
+             `git diff --stat b8904ea4..1128197e -- core/ lib*/ arch/ plugin/ tools/ kernelcommon/
+             CMakeLists.txt build.sh` is empty, so HEAD's engine code (1128197e) is the code that
+             image was built from (b8904ea4).
+  limit      `--ulimit memlock=8388608:8388608`; the session inherits 8 MiB, so this is the boot
+             F13 described, not a raised one.
+  warning    all four boots, verbatim: `the pinned range 0x... (21.78 GiB) could not be locked
+             against swap (mlock2: Cannot allocate memory), RLIMIT_MEMLOCK is 8.00 MiB`, and
+             `... | cgroup memory unlimited | memlock 8.00 MiB`.
+  VmLck      `/proc/<pid>/status` 5.566 MiB at the start of every boot and 5.574 MiB at the end:
+             none of it is this range, which the log says was refused whole. `Swap:` 0.00 MiB on
+             the whole process in `smaps_rollup` at both edges of every boot.
+
+RUNS (one container at a time, sequential; 8 s cooldown after b1, 20 s after b2 and b3)
+--------------------------------------------------------------------------------------
+  boot  reps  requests  samples (all idle / all B)   short_a idle/B   Swap: max   pswpin  pswpout  majflt  peak_junc
+  b1    2     8         227 (108 / 22)               24 / 4           0.00 MiB    +1614   +0       +1      102 C
+  b2    3     12        329 (155 / 36)               35 / 10          0.00 MiB    +215    +0       +0      104 C
+  b3    3     12        313 (158 / 33)               36 / 7           0.00 MiB    +2      +0       +0      107 C
+  b4    3     12        309 (156 / 33)               36 / 6           0.00 MiB    +9      +0       +0      109 C
+  total       44        1178 (577 / 124)            131 / 27         0.00 MiB in every sample
+
+  `Swap:` is 0.00 MiB in every sample; `Rss` is 22303.0 MiB in every sample of every boot; `Size`
+  is 22303.0 MiB. The phase's 11 `short_a.B` cells are part of the 124 B-window samples; the
+  samples outside `short_a` are the other three F11 scenarios, taken with the same cadence because
+  the sampler runs for the whole boot.
+  Cadence: nominal 250 ms. Worst gap between consecutive samples 304.50 ms (b3, ctrl.idle ->
+  ctrl.B); worst inside a `short_a` window 268.04, 255.09, 255.17, 253.53 ms (b1-b4). A gap is not
+  a hole for this question: `Swap:` is a per-VMA count and `pswpout` a monotone counter, so a page
+  that left and came back between samples would still have moved `pswpout` by one.
+  Sample cost: 17.718 ms worst (b1, sample 187, during `short_a.A`), 4.477-7.654 ms worst in the
+  other three boots -- under the cadence it samples at, so the sampler does not sit on the
+  client's thread.
+  Host during every boot: SwapTotal 8192 MiB on zram0, SwapFree 6594.8 -> 6602.6 MiB (b1) and
+  6567.5-6568.6 MiB (b2-b4), MemAvailable never below 18750 MiB (`b<N>-host.txt`;
+  `mem_avail_min_mib` in the JSON). Desktop VRAM 1.08-2.37 GiB while the boots ran, measured and
+  never freed.
+
+`short_a.B` TTFT, the cell F11's outlier is in (ms): 141.23, 140.34 (b1) / 126.54, 122.27, 124.07
+(b2) / 111.00, 108.69, 107.49 (b3) / 100.64, 103.64, 103.03 (b4). F11's main runs were 106.5-122.2
+with 383.94 as the outlier. Each `short_a.B` pays 36-168 MiB of H2D, the arena fill again paid in
+the idle window as F11 recorded. Per-request H2D deltas total 45.4-63.4 GiB per boot, the server's
+own totals for the same runs 49.6-68.8 GiB.
+
+KNOWN LIMITS OF THIS SAMPLER (for reuse; none of them moves the numbers above)
+------------------------------------------------------------------------------
+1. `read_smaps_vma` counts a contiguous anonymous successor VMA in `n_vmas` but parses its fields
+   into a throwaway dict, so a range the kernel had split would be *undercounted*. It was not
+   split here: the primary VMA's `Size` equals the whole named range.
+2. `Swap:`/`Rss:` are stored as MiB rounded to 0.01, so a single 4 KiB page would read as 0.00.
+   Not load-bearing here: `pswpout` +0 is exact to the page and excludes page-out entirely, and
+   `SwapFree` is read from `/proc/meminfo` each sample.
+3. `Size`, the VMA start and `n_vmas` are not saved per sample or in `pool.describe()`.
+4. The `largest-anonymous-mapping` fallback compares an integer with `None` and would raise
+   `TypeError` (it was never reached in these boots).
+5. `majflt`/`minflt` are process-wide: they can only bound what the pool did, never name it.
+6. `bench-f14.py`'s docstring said "VmLck 0" for boot B. Corrected after the runs to what was
+   measured (5.566 MiB process-wide, none of this range); no code changed.
+
+DISCARDED
+---------
+`b1-ulimit-bytes-*`: the first attempt passed `--ulimit memlock=8:8`, which podman reads as 8
+**bytes**. The engine then logged a 4 KiB range and `memlock 8 B` (`b1-ulimit-bytes-sysinfo.txt`);
+the pool resolution fell back to "largest anon" and died on `/proc/1/smaps`
+(`PermissionError: [Errno 13] Permission denied: '/proc/1/smaps'` -- the container's own pid 1);
+zero dispatches were counted and no request was made (`b1-ulimit-bytes-server.log`). Kept because
+it is the evidence for the byte-suffixed value every later boot uses; it carries no result and is
+excluded from every number above.
+
+HEALTH (b<N>-dmesg-tail.log.gz, b<N>-peak-temp.txt, f14-driver.log.gz)
+----------------------------------------------------------------------
+No `amdgpu` ring timeout, GPU reset, VM fault or `kfd` fault in any boot; the watchdog never fired
+(no `WATCHDOG_ABORT`). Peak junction temperature, as the watchdog recorded it: 102, 104, 107, 109 C
+in b1-b4 -- rising boot by boot, where the run started at 62-67 C. That is why four boots are
+enough: the measurement is counts, not timings.
