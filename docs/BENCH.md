@@ -111,12 +111,17 @@ Times are the host's local clock (CET), as the mtimes of the files each phase wr
 
 **What of the above is on `main`.** F18 merged the `f15-boot-fill` and `f16-stager-floor` engines
 with those two phases' records, and `f17-floor-yields`' record without its lever: `main`
-`8bc963de` -> `698898ed` for the engine (the commit that writes this down rides on top), fast
-forward, no history rewritten. `f16-floor-sweep` (`0cab3ea1`, the
+`8bc963de` -> `4f209780` for the engine (the stack's `080b3094` plus four review commits; the
+commits that write this down ride on top), fast-forward, no history rewritten. `f16-floor-sweep` (`0cab3ea1`, the
 `RADIANCE_F16_FLOOR` image the floor was chosen on) and `f17-lever` (`2bdd4f04`, the measured
 negative) are not merged and stay on their branches. F18 ran no boots, so the table gains no row;
 what it changed in the engine is the review's seeding criterion, written up in `IMPLEMENTATION.md`
 with the reason the archived figures still stand.
+
+The suite on that tip reads 234 of 237: `tokenizer_perf_test` passes alone and only misses its CPU
+budget under a parallel build on this host (the exclusion F15 and F16 already carry), and the two
+`kbench_model_qwen3.8-next-flash-iqr-v4` replays fail the same `avx_hc_read` case with the same
+numbers at `8bc963de` -- measured there in a separate build -- so they are not this stack's.
 
 ## Writing a new phase
 

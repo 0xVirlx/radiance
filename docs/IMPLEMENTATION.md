@@ -351,8 +351,9 @@ was told not to touch; the phase stops here and the decision is open.
 F18 put the two measured phases on `main` and left the rest on their branches, so that a reader of
 this document can tell which of the verdicts above is a shipped behaviour.
 
-**Delivered, fast-forward, no history rewritten** (`main` `8bc963de` -> `698898ed`, the code tip;
-the commit that carries this paragraph rides on top of it): F15's engine --
+**Delivered, fast-forward, no history rewritten** (`main` `8bc963de` -> `4f209780`, the code tip,
+which is the stack's `080b3094` plus the review's four commits; the commits that carry this paragraph
+ride on top): F15's engine --
 the ranking seeded from `--expert-profile` (`HeatParams::seed_profile`, `HeatEngine::seeded()`) and
 the idle fill unlocked before the first step when every dynamic rank that can move a unit is seeded
 (`Engine::heat_seeded_`, read by `arena_tick`) -- and F16's floor (`MoverConfig::fill_floor` set to
