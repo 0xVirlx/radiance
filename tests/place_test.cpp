@@ -2188,6 +2188,9 @@ struct LoanRig {
     int         floor = 0;
     /* MoverConfig::fill_floor, for the test of it. */
     int         fill_floor = 0;
+    /* Dedicated staging slots on the class under test (SlabClass::n_stage), which sit inside its
+     * target and are never in the free list. */
+    int         stage = 0;
 
     explicit LoanRig(int n_expert = 8) : hf(n_expert) {}
 
@@ -2199,6 +2202,9 @@ struct LoanRig {
         mc.turnover_adaptive = adaptive;
         mc.fill_floor = fill_floor;
         if (adaptive) mc.turnover_floor = floor;
+        if (stage > 0)
+            hf.plan.classes[(size_t)hf.plan.units[(size_t)hf.unit_of_expert(0)].slab_class].n_stage =
+                stage;
         RAD_TRY(m.init(hf.f.prog, hf.plan, mc));
         RAD_TRY(rad_stream_create(&compute, 0));
         RAD_TRY(m.bind_compute_stream(compute, 0));
@@ -2446,8 +2452,8 @@ TEST(the_fill_stops_at_its_free_slot_floor) {
 }
 
 /* A floor larger than a class's own slab would leave the fill nothing to do, and a class with no
- * resident expert holds nothing for a swap to demote: the floor is bounded by half the class's
- * covered slots, so a small class still fills. */
+ * resident expert holds nothing for a swap to demote: the floor is bounded by half the slots the
+ * fill can take, so a small class still fills. */
 TEST(a_fill_floor_larger_than_the_class_still_fills_half_of_it) {
     LoanRig r(24);
     r.turnover = 2;
@@ -2462,11 +2468,39 @@ TEST(a_fill_floor_larger_than_the_class_still_fills_half_of_it) {
         CHECK_OK(r.dispatch());
     for (int k = 0; k < 4; ++k) CHECK_OK(r.dispatch());
     /* Half of what the class covers stays free and the other half holds residents: without the
-     * bound the fill would issue nothing at all and the class would stay empty. */
+     * bound the fill would issue nothing at all and the class would stay empty. With no staging
+     * reserved, what the fill can take is what the class covers. */
     const int64_t covered = r.m.covered_slots(kc);
     CHECK(covered > slots);                       /* its fixed slots and its lent ones */
+    CHECK_EQ(r.m.fillable_slots(kc), covered);
     CHECK(r.m.flex_used_bytes() > 0);
     CHECK_EQ(r.m.free_slots(kc), covered / 2);
+}
+
+/* A class's dedicated staging slots sit inside its target and are never in the free list, so the
+ * half bound counts what the fill can take, not them: counting them would raise the floor past
+ * half the fillable room and leave the class emptier than the bound promises. */
+TEST(the_fill_floor_bounds_half_of_what_the_fill_can_take) {
+    LoanRig r(24);
+    r.turnover = 2;
+    r.fill_floor = 1000;
+    r.stage = 3;
+    CHECK_OK(r.build());
+    const size_t kc = (size_t)r.hf.plan.units[(size_t)r.hf.unit_of_expert(0)].slab_class;
+
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
+        CHECK_OK(r.dispatch());
+    for (int k = 0; k < 4; ++k) CHECK_OK(r.dispatch());
+    CHECK(r.m.flex_used_bytes() > 0);
+    /* The ring is inside the covered range the loan extends and is never free, so what the fill
+     * can take is three slots fewer than that range. */
+    const int64_t covered = r.m.covered_slots(kc);
+    CHECK_EQ(covered - r.m.fillable_slots(kc), (int64_t)3);
+    /* Half of the slots the fill may take, and strictly fewer than half of every covered slot: the
+     * staging ring is not room the fill ever had. */
+    CHECK_EQ(r.m.free_slots(kc), r.m.fillable_slots(kc) / 2);
+    CHECK(r.m.free_slots(kc) < covered / 2);
 }
 
 /* And it is not added to the turnover reserve: once the swaps asked for make that reserve larger

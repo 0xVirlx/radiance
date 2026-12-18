@@ -629,10 +629,16 @@ public:
     int64_t free_slots(size_t klass) const {
         return klass < pools_.size() ? pools_[klass].slab.n_free() : 0;
     }
-    /* Slots a class's slab covers: what the fill could ever fill, free or held. Rank thread only,
-     * like free_slots(). */
+    /* Slots a class's slab covers: what may be handed out at all, free or held. Not what the fill
+     * can take: the staging slots LayerStager owns are covered and never free (fillable_slots).
+     * Rank thread only, like free_slots(). */
     int64_t covered_slots(size_t klass) const {
         return klass < pools_.size() ? pools_[klass].slab.covered() : 0;
+    }
+    /* The slots of a class the fill may ever take: covered_slots() less the staging slots, which
+     * are equal when the class reserves none. Rank thread only. */
+    int64_t fillable_slots(size_t klass) const {
+        return klass < pools_.size() ? fillable_slots(pools_[klass]) : 0;
     }
     /* The bytes the fill would still take, over the classes that lend: the free slots past the
      * working reserve, the turnover slots and the class's fill floor, in the same expression
@@ -1069,11 +1075,18 @@ private:
     int  promote_to(int32_t unit, int64_t slot);
     /* Promote the hottest pooled units of one class into up to `room` free slots. */
     int  fill(size_t klass, int64_t room, HeatEngine* heat);
-    /* MoverConfig::fill_floor for one class, bounded by half the slots it covers: a floor at or
-     * past the class's own size would leave the fill nothing to take, and a class with no resident
-     * expert holds nothing for a swap to demote -- so half is the most the fill may leave there. */
+    /* The slots of a class's slab the fill may ever take: the covered ones less the staging slots
+     * LayerStager owns, which sit inside segment zero's target and are never in the free list. A
+     * non-movable class claims its staging out of the slab at init, the same slots by the time the
+     * fill runs; counting them would bound the floor by room no fill can have. */
+    int64_t fillable_slots(const ClassPools& cp) const {
+        return std::max<int64_t>(cp.slab.covered() - (int64_t)cp.layer_stage_slots.size(), 0);
+    }
+    /* MoverConfig::fill_floor for one class, bounded by half the slots the fill can take: a floor
+     * at or past them would leave the fill nothing to do, and a class with no resident expert
+     * holds nothing for a swap to demote -- so half is the most the fill may leave there. */
     int64_t fill_floor_slots(const ClassPools& cp) const {
-        return std::min<int64_t>(std::max(cfg_.fill_floor, 0), cp.slab.covered() / 2);
+        return std::min<int64_t>(std::max(cfg_.fill_floor, 0), fillable_slots(cp) / 2);
     }
     void count_flex();
 };
