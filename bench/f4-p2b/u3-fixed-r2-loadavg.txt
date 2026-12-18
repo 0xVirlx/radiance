@@ -1,0 +1,6 @@
+=== uptime before u3-fixed-r2 ===
+ 13:19:29 up 7 days, 19:11,  1 user,  load average: 5.21, 3.71, 3.05
+=== free -m before u3-fixed-r2 ===
+               total        used        free      shared  buff/cache   available
+Mem:           64093       34694       29777        6355        9424       29398
+Swap:           8191        8191           0

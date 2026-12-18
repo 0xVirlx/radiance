@@ -1,0 +1,22 @@
+=== timestamp before p6-base-r1 ===
+2026-12-17T23:51:57+01:00
+=== uptime before p6-base-r1 ===
+ 23:51:57 up 1 day,  9:05,  1 user,  load average: 4.30, 3.98, 3.63
+=== free -m before p6-base-r1 ===
+               total        used        free      shared  buff/cache   available
+Mem:           64093       18783       30963         379       18217       45309
+Swap:           8191        1247        6944
+=== vram_used_bytes before p6-base-r1 ===
+1735553024
+=== temps before p6-base-r1 ===
+edge: 58.0C
+junction: 66.0C
+mem: 64.0C
+=== timestamp after p6-base-r1 ===
+2026-12-17T23:52:26+01:00
+=== vram_used_bytes after p6-base-r1 ===
+1620750336
+=== temps after p6-base-r1 ===
+edge: 64.0C
+junction: 72.0C
+mem: 70.0C

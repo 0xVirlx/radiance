@@ -1,0 +1,2 @@
+=== uptime before copyless-r2 ===
+ 13:02:59 up 7 days, 18:54,  1 user,  load average: 3.24, 2.45, 2.06

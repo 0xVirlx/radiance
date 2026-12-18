@@ -1,0 +1,2 @@
+=== uptime before u3-fixed-r2 ===
+ 13:12:20 up 7 days, 19:04,  1 user,  load average: 4.74, 3.32, 2.67

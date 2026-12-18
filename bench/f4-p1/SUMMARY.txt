@@ -1,0 +1,86 @@
+F4 Phase 4 Lever #1: copyless-residents A/B on RX 6900 XT 16GB (gfx1030)
+Image: localhost/radiance:gfx1030  Model: qwen4-35b-a3b-iq4r-v4-df2 (IQ4R-v4 DFlash2, u3)
+Config: server host 127.0.0.1 port 8000, kernels libgfx1030/libavx/spechub, log info; memory gpu-headroom-mib 256;
+  placement expert_tiered, host-pool-mib 20480, ngram-placement disk, kv-cache-dtype i8, max-model-len 4096,
+  max-num-seqs 1, num-speculative-tokens 3, vision-tower-placement ram, expert-profile /bench/qwen4-df2.eprof,
+  expert-pin-top 0.35. Contender B adds models.qwen4-35b-a3b-iq4r-v4-df2.copyless-residents: true.
+Interleave: ctrl-r1 -> copyless-r1 -> ctrl-r2 -> copyless-r2 -> ctrl-r3 -> copyless-r3; identical Podman flags; stop -t 120 + rm -f.
+
+Run           held  pinned       slab   res%  settled      io_uring  host-pool funded/copyless status                              H2D GiB  D2H GiB  prom   dem  readmits  slab-starved  quarantined  prefill#1  chat#1  chat#2  code#1  code#2  prefillDec  decodeMean  TTFTmean  loadavg(1/5/15)
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ctrl-r1       2.24  3547/10240   2330  57.4%  707.00MiB  yes       off (classic)                                                   11.58     4.28  3624  3720      1780            96         6852    3280.20   93.37  106.17  144.09  165.55      156.54      133.14    167.0m  1.82/1.89/1.84
+copyless-r1   1.85  3547/10240   2606  60.1%  652.80MiB  yes       seeded 2574 (3.80 GiB), all 2574/2574 residents funded           9.91     0.00  3169  3273      1510            75         5957    3265.36   77.11  101.97  119.83  167.80      164.49      126.24    155.0m  2.60/2.11/1.92
+ctrl-r2       1.67  3547/10240   2739  61.4%  669.35MiB  yes       off (classic)                                                    9.68     3.71  3167  3272      1560           109         5969    3285.86   89.27   86.27  149.96  160.79      167.12      130.68    173.9m  2.63/2.25/1.98
+copyless-r2   1.58  3547/10240   2802  62.0%  683.61MiB  yes       seeded 2770 (4.09 GiB), all 2770/2770 residents funded           9.23     0.00  2908  3017      1378           113         5471    3302.51   72.12  101.88  147.68  168.58      168.62      131.78    147.4m  3.24/2.45/2.06
+ctrl-r3       1.46  3547/10240   2887  62.8%  664.96MiB  yes       off (classic)                                                    9.61     3.30  3256  2945      1603           120         5756    1133.12   32.49   77.37  117.26   77.80      128.51       86.69    322.5m  4.06/2.79/2.19
+copyless-r3   1.55  3547/10240   2819  62.2%  682.73MiB  yes       seeded 2787 (4.12 GiB), all 2787/2787 residents funded           9.71     0.00  3262  2884      1556           121         5713    3270.80   79.72   45.10  150.44  107.69      102.50       97.09    154.4m  5.89/3.41/2.43
+
+Per-run details:
+- ctrl-r1: held 2.24 GiB, pinned 3547/10240 + slab 2330 (32 shadow) => res 57.4%
+  settled 707.00 MiB free vs 345.11 MiB target; io_uring yes; off (classic)
+  prefill#1 3280.20 tok/s, decode 156.54; chat 93.37/106.17; code 144.09/165.55; decodeMean 133.14; TTFTmean 167.0 ms
+  mover: 11.58 GiB h2d, 4.28 GiB d2h, prom 3624, dem 3720, readmits 1780, slab-starved 96 (pool-starved 0), quarantined 6852; loadavg 1.82/1.89/1.84
+  warnings: 1 (W device: the pinned range 0x7f488fc00000 (21.78 GiB) could not be locked against swap (ml...)
+  DMA batch fallback to compute stream: yes
+- copyless-r1: held 1.85 GiB, pinned 3547/10240 + slab 2606 (32 shadow) => res 60.1%
+  settled 652.80 MiB free vs 345.13 MiB target; io_uring yes; seeded 2574 (3.80 GiB), all 2574/2574 residents funded
+  prefill#1 3265.36 tok/s, decode 164.49; chat 77.11/101.97; code 119.83/167.80; decodeMean 126.24; TTFTmean 155.0 ms
+  mover: 9.91 GiB h2d, 0.00 GiB d2h, prom 3169, dem 3273, readmits 1510, slab-starved 75 (pool-starved 0), quarantined 5957; loadavg 2.60/2.11/1.92
+  warnings: 1 (W device: the pinned range 0x7f458f000000 (21.78 GiB) could not be locked against swap (ml...)
+  DMA batch fallback to compute stream: no
+- ctrl-r2: held 1.67 GiB, pinned 3547/10240 + slab 2739 (32 shadow) => res 61.4%
+  settled 669.35 MiB free vs 345.12 MiB target; io_uring yes; off (classic)
+  prefill#1 3285.86 tok/s, decode 167.12; chat 89.27/86.27; code 149.96/160.79; decodeMean 130.68; TTFTmean 173.9 ms
+  mover: 9.68 GiB h2d, 3.71 GiB d2h, prom 3167, dem 3272, readmits 1560, slab-starved 109 (pool-starved 0), quarantined 5969; loadavg 2.63/2.25/1.98
+  warnings: 1 (W device: the pinned range 0x7f918a400000 (21.78 GiB) could not be locked against swap (ml...)
+  DMA batch fallback to compute stream: yes
+- copyless-r2: held 1.58 GiB, pinned 3547/10240 + slab 2802 (32 shadow) => res 62.0%
+  settled 683.61 MiB free vs 345.11 MiB target; io_uring yes; seeded 2770 (4.09 GiB), all 2770/2770 residents funded
+  prefill#1 3302.51 tok/s, decode 168.62; chat 72.12/101.88; code 147.68/168.58; decodeMean 131.78; TTFTmean 147.4 ms
+  mover: 9.23 GiB h2d, 0.00 GiB d2h, prom 2908, dem 3017, readmits 1378, slab-starved 113 (pool-starved 0), quarantined 5471; loadavg 3.24/2.45/2.06
+  warnings: 1 (W device: the pinned range 0x7f06e6400000 (21.78 GiB) could not be locked against swap (ml...)
+  DMA batch fallback to compute stream: no
+- ctrl-r3: held 1.46 GiB, pinned 3547/10240 + slab 2887 (32 shadow) => res 62.8%
+  settled 664.96 MiB free vs 345.11 MiB target; io_uring yes; off (classic)
+  prefill#1 1133.12 tok/s, decode 128.51; chat 32.49/77.37; code 117.26/77.80; decodeMean 86.69; TTFTmean 322.5 ms
+  mover: 9.61 GiB h2d, 3.30 GiB d2h, prom 3256, dem 2945, readmits 1603, slab-starved 120 (pool-starved 0), quarantined 5756; loadavg 4.06/2.79/2.19
+  warnings: 1 (W device: the pinned range 0x7fafca400000 (21.78 GiB) could not be locked against swap (ml...)
+  DMA batch fallback to compute stream: yes
+- copyless-r3: held 1.55 GiB, pinned 3547/10240 + slab 2819 (32 shadow) => res 62.2%
+  settled 682.73 MiB free vs 345.11 MiB target; io_uring yes; seeded 2787 (4.12 GiB), all 2787/2787 residents funded
+  prefill#1 3270.80 tok/s, decode 102.50; chat 79.72/45.10; code 150.44/107.69; decodeMean 97.09; TTFTmean 154.4 ms
+  mover: 9.71 GiB h2d, 0.00 GiB d2h, prom 3262, dem 2884, readmits 1556, slab-starved 121 (pool-starved 0), quarantined 5713; loadavg 5.89/3.41/2.43
+  warnings: 1 (W device: the pinned range 0x7f9d33400000 (21.78 GiB) could not be locked against swap (ml...)
+  DMA batch fallback to compute stream: no
+
+Per-pair delta (copyless - ctrl):
+Pair            chat mean (tok/s)           code mean (tok/s)          prefillDec (tok/s)  overall decodeMean (tok/s)           prefill#1 (tok/s)                     D2H GiB                     H2D GiB                slab-starved
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+p1                         -10.22                      -11.00                       +7.95                       -6.90                      -14.84                      -4.280                      -1.670                         -21
+p2                          -0.77                       +2.75                       +1.50                       +1.09                      +16.65                      -3.710                      -0.450                          +4
+p3                          +7.48                      +31.53                      -26.02                      +10.40                    +2137.69                      -3.300                      +0.100                          +1
+
+Aggregate comparison across the 3 pairs (A = ctrl, B = copyless):
+Metric                             A mean     A median       B mean     B median   delta mean delta median
+--------------------------------------------------------------------------------------------------------------
+chat mean (tok/s)                   80.82        87.77        79.65        87.00        -1.17        -0.77
+code mean (tok/s)                  135.91       154.82       143.67       143.82        +7.76        +2.75
+prefillDec (tok/s)                 150.73       156.54       145.20       164.49        -5.52        +1.50
+overall decodeMean (tok/s)         116.84       130.68       118.37       126.24        +1.53        +1.09
+prefill#1 (tok/s)                 2566.39      3280.20      3279.56      3270.80      +713.17       +16.65
+D2H GiB                              3.76         3.71         0.00         0.00        -3.76        -3.71
+H2D GiB                             10.29         9.68         9.62         9.71        -0.67        -0.45
+slab-starved                       108.33       109.00       103.00       113.00        -5.33        +1.00
+readmissions                      1647.67      1603.00      1481.33      1510.00      -166.33      -182.00
+promotions                        3349.00      3256.00      3113.00      3169.00      -236.00      -259.00
+demotions                         3312.33      3272.00      3058.00      3017.00      -254.33      -255.00
+quarantined                       6192.33      5969.00      5713.67      5713.00      -478.67      -498.00
+
+Notes:
+- res% = (pinned + slab)/total routed experts from each server log (routed = 10240).
+- chat mean = mean(chat#1, chat#2); code mean = mean(code#1, code#2); prefillDec = prefill#1 decode tok/s; decodeMean = mean of all 5 tests (server predicted_per_second); TTFTmean = mean of the 5 server ttft_ms.
+- Host-pool funding: copyless seeded a host copy for every movable resident expert in all 3 copyless runs (slab slots minus 32 shadow equals seeded count), so no resident was left unfunded; the pinned 3547 are static residents and need no copy. Host pool budget is 21.78 GiB incl. the 1.78 GiB non-routed placement; seeded copy bytes are 3.80-4.12 GiB, well inside the budget.
+- All 6 runs emitted the same single W device memlock warning (RLIMIT_MEMLOCK is 8.00 MiB inside the container despite --ulimit memlock=-1:-1; pinned ranges stay swappable) and no errors. All runs report 'io_uring available'.
+- Ctrl runs r1/r2/r3 logged 'mover: a DMA batch went to the compute stream instead' (DMA queue behind); copyless runs did not.
+- Shared desktop host: loadavg rose over the sequence; ctrl-r3 and copyless-r3 ran under the highest load (4.06 and 5.89 1-min) with visibly degraded metrics, so r3 is noisy. Also copyless-r1 code#2 had slightly different draft counts (495 drafts/349 accepted/166 steps vs 492/346/165) and copyless-r3 code#1 likewise (495/348/166); all other tests matched the expected acceptance/step counts.
+- Held VRAM varied run to run (1.46-2.24 GiB ctrl, 1.55-1.85 GiB copyless), moving the slab size and res% between runs; comparisons should weight the per-pair deltas and medians over absolute single-run numbers.

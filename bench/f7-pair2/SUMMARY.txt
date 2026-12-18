@@ -1,0 +1,83 @@
+F7 Phase 2 pair2: main vs base-r1 A/B on RX 6900 XT 16GB (gfx1030)
+Date: 2026-12-17 23:30-23:33 UTC
+Images: A=base-r1 localhost/radiance:gfx1030-base-r1 (008c3a0707fb); B=main localhost/radiance:gfx1030 (a6696ca7f033, main @ 61343d2a)
+Model: qwen4-35b-a3b-iq4r-v4-df2 (IQ4R-v4 DFlash2)
+Config (identical for A and B): gpu-headroom-mib 256, vision-tower-placement ram, host-pool-mib 20480,
+  ngram-placement disk, kv-cache-dtype i8, max-model-len 4096, max-num-seqs 1, num-speculative-tokens 7,
+  draft-window adaptive, expert-profile /bench/qwen4-df2.eprof, expert-pin-top 0.35; kernels libgfx1030,libavx,spechub; log info.
+Interleave: sequential AB (base-r1 -> 60s cooldown -> main); same Podman flags; /health wait; stop -t 120 + rm -f.
+Desktop VRAM kept by host during pair2 (basal): ~5.17-5.23 GiB before/after arms (rocm-smi 5.18-5.62 GB used,
+  no KFD PIDs), i.e. 5.18-5.27 GiB range. CAVEAT: this basal load is high and differs slightly between arms
+  (base-r1 already held 5.54 GiB vs main 5.34 GiB, delta 0.20 GiB), so slab budgets/performance are confounded
+  by desktop VRAM; with this basal, base-r1 got 0 slab slots while main got 176 slab slots.
+
+STATUS: COMPLETE -- both runs clean (base-r1 rc=0, main rc=0); 0 E lines, 0 faults in server logs and dmesg tails.
+
+Run         held GiB hw_queues MiB claimable  pinned/slab  res%     settled free/target   H2D GiB D2H GiB slab-starved readmissions prefill#1 chat mean code mean prefillDec decodeMean TTFTmean
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+base-r1        5.54      330.62      9.08  3507/10240+0   34.25%  760.70/345.11 MiB   14.43    0.00         1110         1368     2488.35     73.77    107.50     104.41      93.39   312.4m
+main           5.34      265.32      9.34  3547/10240+176 36.36%  544.68/345.12 MiB   13.64    1.04          117         1120     2580.44     74.91    106.54      99.50      92.48   290.6m
+
+Notes:
+- res% = (pinned experts + slab slots) / 10240, as in F4 summaries.
+- base-r1 hardware queues: 4 a card at 32.66 MiB = 330.62 MiB; main: 2 new of 4 (reuses 2 idle already held) =
+  265.32 MiB, + 200.00 MiB resident queue scratch. Base mover: 0 slab slots (0 shadow), 6770 pinned pool slots,
+  8.39 GiB static vram. Main mover: 176 slab slots (32 shadow, up to 160 more kept free out of a loan),
+  6730 pinned pool slots, 8.45 GiB static vram.
+- base-r1 settled wording: "760.70 MiB free against 345.11 MiB ... The split accounted for it: neither pool could
+  address another byte". main settled wording: "544.68 MiB free, against 345.12 MiB ... kept for the step staging
+  and for what is built on first use" (no lazy/first-use explanation line in main).
+- base-r1: hot set 3507/10240 pinned, 40 of hot set had no slot, 0 slab slots; prefill staging 483.62 MiB;
+  prefill stager 39 layer passes, 6085 units (8.99 GiB) in 58 copies, 531 units read in place;
+  heat engine 22800 dispatches, 3671 promotions, 3080 demotions, 1368 readmits (37%); 6146 slots quarantined.
+- main: hot set 3547/10240 pinned, 0 hot had no slot; prefill staging 470.34 MiB;
+  prefill stager 39 layer passes, 5896 units (8.71 GiB) in 266 copies, 506 units read in place;
+  heat engine 21640 dispatches, 3333 promotions, 2893 demotions, 1120 readmits (34%); 5817 slots quarantined;
+  5 host copies given by lent units to budgeted victims.
+- XpStats base-r1: I rank 0: expert prefetch: 40869 copies planned, 17191 of 40863 looked back on routed (42.1%),
+  15410 requests dropped behind a slow queue, 0 rests
+- XpStats main: I rank 0: expert prefetch: 18907 copies planned, 3880 of 11324 stepped entries hit a routed expert
+  (34.3%), 8136 requests dropped behind a slow queue, 1 rests
+  plus: I rank 0: expert prefetch resting: the steps hit 29% of its last 3128 stepped entries, under the 30% that
+  pays for them; it measures again every 8192 passes
+- Warnings: base-r1 2 W (mlock2 warning + "pinning first 64.00 MiB staging window took 2.2 s"); main 1 W (mlock2).
+  Errors: 0 E in both. dmesg tails and server logs: 0 hits for 0x8000000000|gfxhub|ring.*timeout|GPU reset|
+  HSA_STATUS_ERROR|page fault.
+- loadavg (before run): base-r1 3.30/3.31/3.20; main 3.80/3.72/3.38.
+
+Per-prompt A/B table (base-r1 -> main, delta = main - base-r1):
+Prompt   Tokens(p/g)  Prefill tok/s (delta%)      Decode tok/s (delta%)     TTFT ms (delta%)       Draft/Acc (base -> main)       Steps (delta%)
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+chat#1   56/256       189.60 -> 230.75 (+21.7%)   69.80 -> 71.39 (+2.3%)    295.9 -> 243.3 (-17.8%) 429/145 (33.8%) -> 424/143 (33.7%)  112 -> 111 (-0.9%)
+chat#2   56/256       220.73 -> 230.91 (+4.6%)    77.74 -> 78.43 (+0.9%)    254.2 -> 243.0 (-4.4%)  453/142 (31.3%) -> 453/142 (31.3%)  116 -> 116 (+0.0%)
+code#1   45/512       183.01 -> 193.66 (+5.8%)    106.74 -> 106.96 (+0.2%)  246.4 -> 232.9 (-5.5%)  603/364 (60.4%) -> 624/378 (60.6%)  146 -> 132 (-9.6%)
+code#2   45/512       185.43 -> 195.81 (+5.6%)    108.26 -> 106.13 (-2.0%)  243.2 -> 230.3 (-5.3%)  582/370 (63.6%) -> 548/382 (69.7%)  147 -> 132 (-10.2%)
+prefill#1 1298/256    2488.35 -> 2580.44 (+3.7%)  104.41 -> 99.50 (-4.7%)   522.4 -> 503.8 (-3.6%)  245/210 (85.7%) -> 240/216 (90.0%)  45 -> 44 (-2.2%)
+TOTAL/MEAN            2488.35 -> 2580.44 (+3.7%)  93.39 -> 92.48 (-1.0%)    312.4 -> 290.6 (-7.0%)  2312/1231 (53.2%) -> 2289/1261 (55.1%) 566 -> 535 (-5.5%)
+                      (prefill#1)               (decodeMean of 5)         (TTFTmean of 5)        (sum draft/acc)                  (sum steps)
+
+Aggregates delta (main - base-r1):
+  prefill#1   +92.09 tok/s (+3.70%)   [base 2488.35, main 2580.44]
+  chat mean    +1.15 tok/s (+1.55%)   [base 73.77, main 74.91]
+  code mean    -0.95 tok/s (-0.89%)   [base 107.50, main 106.54]
+  prefillDec   -4.90 tok/s (-4.70%)   [base 104.41, main 99.50]
+  decodeMean   -0.90 tok/s (-0.97%)   [base 93.39, main 92.48]
+  TTFTmean    -21.77 ms   (-6.97%)   [base 312.41, main 290.64]
+
+Signal vs noise:
+- Signal (consistent across all 5 prompts, same direction): prefill tok/s +3.7%..+21.7% and TTFT -3.6%..-17.8%;
+  main also cuts hardware-queue VRAM 330.62 -> 265.32 MiB (+0.26 GiB claimable), enables 176 slab slots vs 0,
+  and drops slab-starved events 1110 -> 117 and readmissions 1368 -> 1120. Expert prefetch plan drops 40869 -> 18907
+  and drops 15410 -> 8136; main adds the resting condition (29% < 30%).
+- Noise/confounded: decode throughput is flat (decodeMean -0.97%, chat +1.55%, code -0.89%, prefillDec -4.70%);
+  code mean and prefillDec regressions are <=5% and within single-run noise; the 0.20 GiB basal held-VRAM
+  difference (5.54 vs 5.34 GiB, desktop basal ~5.18-5.27 GiB) shifts slab budgets (0 vs 176 slots), so decode
+  and slab effects are confounded by baseline VRAM. Single sequential pair (no ABBA interleave) at high basal load.
+- Structural VRAM accounting improvement is clear (queues reused, claimable +0.26 GiB, slab-starved down ~89%),
+  but with basal ~5.2 GiB the tok/s A/B is NOT CONCLUSIVE: performance roughly ties (decode within noise; small
+  prefill/TTFT edge to main, likely partly from better slab availability). Needs a clean low-desktop-VRAM
+  ABBA pair to separate main's code from basal VRAM noise.
+
+Artifacts: /tmp/radiance-bench/f7-pair2/{base-r1-results.json,main-results.json,base-r1-bench.log,main-bench.log,
+  base-r1-server.log,main-server.log,base-r1-dmesg-tail.log,main-dmesg-tail.log,base-r1-loadavg.txt,main-loadavg.txt,
+  pair2-driver.log,config.yaml,run-pair2.sh,SUMMARY.txt}

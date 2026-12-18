@@ -1,0 +1,11 @@
+=== uptime before main ===
+ 23:32:27 up 1 day,  8:45,  1 user,  load average: 3.80, 3.72, 3.38
+=== free -m before main ===
+               total        used        free      shared  buff/cache   available
+Mem:           64093       13227       26280         376       28455       50865
+Swap:           8191        1250        6941
+=== rocm-smi before main ===
+GPU[0]		: VRAM Total Memory (B): 17163091968
+GPU[0]		: VRAM Total Used Memory (B): 5532819456
+=== vram_used_bytes before main ===
+5532819456

@@ -1,0 +1,6 @@
+=== uptime before u7-adapt-r3 ===
+ 13:20:59 up 7 days, 19:12,  1 user,  load average: 4.81, 3.98, 3.21
+=== free -m before u7-adapt-r3 ===
+               total        used        free      shared  buff/cache   available
+Mem:           64093       34830       29745        6351        9252       29263
+Swap:           8191        8191           0

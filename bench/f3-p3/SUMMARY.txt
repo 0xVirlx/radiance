@@ -1,0 +1,39 @@
+P3 head-to-head: Qwen4-35B-A3B IQ3R-v4 (MTP u2) vs IQ4R-v4-DFlash2 (DF2 u3) on RX 6900 XT 16GB (gfx1030)
+Date: 2026-12-16  Image: localhost/radiance:gfx1030  Seccomp: P1 profile (io_uring active on all runs)
+Settings: gpu-headroom-mib 256, vision-tower-placement ram, ngram-placement disk, kv-cache-dtype i8,
+          max-model-len 4096, max-num-seqs 1, expert-pin-top 0.35, each contender its own .eprof;
+          IQ3R+MTP: host-pool-mib 14336, num-speculative-tokens 2; IQ4R+DF2: host-pool-mib 20480, num-speculative-tokens 3.
+Interleave: iq3r-r1 -> iq4r-r1 -> iq3r-r2 -> iq4r-r2; identical Podman flags; stop -t 120 + rm -f after every run.
+
+Run        Model    held pinned  slab  total  res%  settled  target io_uring prefill#1  chat#1  chat#2  code#1  code#2 prefillDec decodeMean  TTFTpre TTFTmean
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+iq3r-r1    iq3r     2.71  3664/10496  4312  10496 76.0% 715.24MiB 345.10MiB      yes   3356.42  115.18  121.10  147.09  147.69     145.24     135.26   387.2m   135.0m
+iq4r-r1    iq4r     2.51  3547/10240  2143  10240 55.6% 722.70MiB 345.10MiB      yes   3276.47   84.89   74.90  129.05  136.57     149.34     114.95   396.9m   214.3m
+iq3r-r2    iq3r     2.08  3664/10496  4906  10496 81.7% 704.68MiB 345.10MiB      yes   3683.29   56.09  121.22  131.62  137.08     146.99     118.60   353.1m   172.6m
+iq4r-r2    iq4r     1.89  3547/10240  2582  10240 59.9% 714.15MiB 345.11MiB      yes   1398.36   44.62   58.69  111.80  105.66      93.44      82.84   928.7m   262.6m
+
+Per-run details:
+- iq3r-r1: held 2.71, pinned 3664/10496 (34.9%) + slab 4312 => res 76.0%, hot-set without VRAM slot 0, slab-starved 13, dynamic slab slots 4312, pool slots 6869
+  settled 715.24 MiB free vs 345.10 MiB target; io_uring available yes; prefill#1 3356.42 tok/s, TTFT 387.2 ms
+  chat#1 115.18, chat#2 121.10, code#1 147.09, code#2 147.69, prefill#1 decode 145.24 tok/s; decode mean 135.26 tok/s
+  TTFT: chat#1 92.7 ms, code#1 81.7 ms, prefill#1 387.2 ms, mean of 5 tests 135.0 ms
+- iq4r-r1: held 2.51, pinned 3547/10240 (34.6%) + slab 2143 => res 55.6%, hot-set without VRAM slot 0, slab-starved 108, dynamic slab slots 2143, pool slots 6730
+  settled 722.70 MiB free vs 345.10 MiB target; io_uring available yes; prefill#1 3276.47 tok/s, TTFT 396.9 ms
+  chat#1 84.89, chat#2 74.90, code#1 129.05, code#2 136.57, prefill#1 decode 149.34 tok/s; decode mean 114.95 tok/s
+  TTFT: chat#1 352.6 ms, code#1 107.5 ms, prefill#1 396.9 ms, mean of 5 tests 214.3 ms
+- iq3r-r2: held 2.08, pinned 3664/10496 (34.9%) + slab 4906 => res 81.7%, hot-set without VRAM slot 0, slab-starved 0, dynamic slab slots 4906, pool slots 6869
+  settled 704.68 MiB free vs 345.10 MiB target; io_uring available yes; prefill#1 3683.29 tok/s, TTFT 353.1 ms
+  chat#1 56.09, chat#2 121.22, code#1 131.62, code#2 137.08, prefill#1 decode 146.99 tok/s; decode mean 118.60 tok/s
+  TTFT: chat#1 66.5 ms, code#1 60.9 ms, prefill#1 353.1 ms, mean of 5 tests 172.6 ms
+- iq4r-r2: held 1.89, pinned 3547/10240 (34.6%) + slab 2582 => res 59.9%, hot-set without VRAM slot 0, slab-starved 112, dynamic slab slots 2582, pool slots 6730
+  settled 714.15 MiB free vs 345.11 MiB target; io_uring available yes; prefill#1 1398.36 tok/s, TTFT 928.7 ms
+  chat#1 44.62, chat#2 58.69, code#1 111.80, code#2 105.66, prefill#1 decode 93.44 tok/s; decode mean 82.84 tok/s
+  TTFT: chat#1 118.9 ms, code#1 89.4 ms, prefill#1 928.7 ms, mean of 5 tests 262.6 ms
+
+Notes:
+- res% = (pinned + slab)/total routed experts from each server log; IQ3R+MTP has 10496 routed experts (extra MTP layer), IQ4R+DF2 has 10240.
+- Held VRAM on this shared desktop host varied 1.89-2.71 GiB across the 4 runs; P2 runs measured 2.61-4.61 GiB held and settled 817-866 MiB free for IQ4R+DF2.
+- Host is a shared desktop (load average ~3, desktop apps active); iq4r-r2 ran slow across every test, while acceptance/step counts matched its r1 exactly.
+- Clean-run comparison: IQ3R+MTP r1 135.26 vs IQ4R+DF2 r1 114.95 mean decode (and r2 118.60 vs 82.84); both acceptance patterns identical on code (346/492 drafts accepted, 165 steps/512 tokens).
+- Quantization quality (model READMEs, KLD vs BF16, 64,761 positions): IQ4R-v4 mean KL 0.02611, median 0.00266, p99 0.3239, top-1 94.03%, PPL +0.38%; IQ3R-v4 mean KL 0.04924, median 0.00529, p99 0.6126, top-1 92.41%, PPL +1.03%. Python code KL 0.00682 (IQ4R) vs 0.01461 (IQ3R); tool JSON 0.01181 vs 0.01942; AIME math 0.05802 vs 0.11485.
+- Recommendation: IQ4R-v4 DFlash2 for the daily 16 GB config. Speed is within ~5-15% on clean runs (IQ3R+MTP faster decode) while IQ4R nearly halves mean KL and keeps higher top-1 agreement across code/JSON/math; DFlash2 acceptance matches MTP on code. Daily config committed as deploy/compose/gfx1030-16g-daily.radiance.yaml.

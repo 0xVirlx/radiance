@@ -1,0 +1,9 @@
+=== uptime before f5-main-smoke ===
+ 18:21:26 up  3:34,  1 user,  load average: 2.33, 2.43, 2.69
+=== free -m before f5-main-smoke ===
+               total        used        free      shared  buff/cache   available
+Mem:           64093       11089       26137         170       30180       53004
+Swap:           8191           0        8191
+=== rocm-smi before f5-main-smoke ===
+GPU[0]		: VRAM Total Memory (B): 17163091968
+GPU[0]		: VRAM Total Used Memory (B): 3671416832

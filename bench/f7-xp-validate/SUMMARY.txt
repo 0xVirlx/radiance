@@ -1,0 +1,16 @@
+F7 xprefetch validation: one request on main to see the F6 hit counters move
+Date: 2026-12-16 23:24 (log timestamps)  Model: qwen4-35b-a3b-iq4r-v4-df2
+Config: the daily gfx1030-16g config (deploy/compose/gfx1030-16g-daily.radiance.yaml), copied here
+as config.yaml; not an A/B and no bench script.
+
+RECONSTRUCTED NOTE. No SUMMARY was written when this ran; this one is written from the logs and
+response during the migration to bench/ (F13). No number here is new.
+
+Purpose: after F6 began accounting real stepped/hit CAS patches, check on the card that the counter
+moves for a single request. server.log carries the line:
+  rank 0: expert prefetch: 2330 copies planned, 24 of 24 stepped entries hit a routed expert
+  (100.0%), 1152 requests dropped behind a slow queue, 0 rests
+response.json is that request's answer; loadavg.txt is the host's load at the time; server2.log is a
+second boot of the same image.
+
+It is kept as the single-request witness for the F6 counters; the timed pairs are f7-pair2 and f8-pair2.

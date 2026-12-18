@@ -1,0 +1,100 @@
+F4 Phase 4 Lever #2: Adaptive DFlash2 (--draft-window adaptive) vs fixed u3 on RX 6900 XT 16GB (gfx1030)
+Date: 2026-12-16  Image: localhost/radiance:gfx1030  Model: qwen4-35b-a3b-iq4r-v4-df2 (IQ4R-v4 DFlash2)
+Contenders (identical to daily config + pin 0.35):
+  A u3-fixed: num-speculative-tokens 3, default draft-window (fixed)
+  B u3-adapt: num-speculative-tokens 3, draft-window: adaptive
+  C u7-adapt: num-speculative-tokens 7, draft-window: adaptive
+Settings: gpu-headroom-mib 256, vision-tower-placement ram, host-pool-mib 20480, ngram-placement disk,
+  kv-cache-dtype i8, max-model-len 4096, max-num-seqs 1, expert-profile /bench/qwen4-df2.eprof,
+  expert-pin-top 0.35; copyless-residents off; kernels libgfx1030,libavx,spechub; log info.
+Interleave: u3-fixed-r1 -> u3-adapt-r1 -> u7-adapt-r1 -> u3-fixed-r2 -> u3-adapt-r2 -> u7-adapt-r2;
+  identical Podman flags; stop -t 120 + rm -f after every run.
+YAML key: models.qwen4-35b-a3b-iq4r-v4-df2.draft-window: adaptive (maps to --draft-window adaptive).
+
+Run           held   res%  settled     io_uring  dw        prefill#1   chat#1   chat#2   code#1   code#2  prefillDec  decodeMean  TTFTmean  chat steps/acc      code steps/acc      prefillDec steps/acc  loadavg(1/5/15)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+u3-fixed-r1   2.01  59.0%  715.51MiB  yes       fixed       3301.74    88.09   100.62   135.48   167.38      103.59      119.03    158.3m  262 st 248/780      330 st 692/984      66 st 186/195         2.26/2.59/2.40
+u3-adapt-r1   1.73  60.9%  669.62MiB  yes       adaptive    3290.83    71.62    95.96   146.64   150.24      166.84      126.26    152.1m  262 st 248/780      331 st 694/987      66 st 186/195         2.69/2.69/2.44
+u7-adapt-r1   1.58  62.0%  674.90MiB  yes       adaptive    3336.75    96.76   101.28   113.09   141.15      176.28      125.71    152.7m  225 st 284/808      299 st 730/1031     47 st 207/222         2.87/2.76/2.47
+u3-fixed-r2   2.06  58.6%  715.09MiB  yes       fixed       3261.98    82.98   106.83   131.51   166.59      149.03      127.39    160.5m  262 st 248/780      330 st 692/984      66 st 186/195         4.74/3.32/2.67
+u3-adapt-r2   1.88  59.9%  698.16MiB  yes       adaptive    3253.01    71.06   101.01   136.13   167.30      163.76      127.85    156.6m  262 st 248/780      330 st 692/984      66 st 186/195         5.84/3.76/2.84
+u7-adapt-r2   1.64  61.5%  679.65MiB  yes       adaptive    3392.50    70.37    99.60   151.35   158.42      196.23      135.19    170.2m  244 st 269/936      267 st 757/1347     41 st 213/244         5.20/3.81/2.89
+
+Per-run details:
+- u3-fixed-r1: held 2.01 GiB, pinned 3547/10240 + slab 2497 (32 shadow) => res 59.0%
+  settled 715.51 MiB free vs 345.11 MiB target; io_uring yes; draft-window fixed (speculation depth 3)
+  prefill#1 3301.74 tok/s, decode 103.59; chat 88.09/100.62; code 135.48/167.38; decodeMean 119.03; TTFTmean 158.3 ms
+  chat 262 st 248/780, code 330 st 692/984, prefillDec 66 st 186/195 (steps, accepted/drafts)
+  loadavg 2.26/2.59/2.40; warnings 1, errors 0; DMA batch fallback to compute stream: yes
+- u3-adapt-r1: held 1.73 GiB, pinned 3547/10240 + slab 2693 (32 shadow) => res 60.9%
+  settled 669.62 MiB free vs 345.11 MiB target; io_uring yes; draft-window adaptive (speculation depth 3)
+  prefill#1 3290.83 tok/s, decode 166.84; chat 71.62/95.96; code 146.64/150.24; decodeMean 126.26; TTFTmean 152.1 ms
+  chat 262 st 248/780, code 331 st 694/987, prefillDec 66 st 186/195 (steps, accepted/drafts)
+  loadavg 2.69/2.69/2.44; warnings 1, errors 0; DMA batch fallback to compute stream: yes
+- u7-adapt-r1: held 1.58 GiB, pinned 3547/10240 + slab 2797 (32 shadow) => res 62.0%
+  settled 674.90 MiB free vs 345.11 MiB target; io_uring yes; draft-window adaptive (speculation depth 7)
+  prefill#1 3336.75 tok/s, decode 176.28; chat 96.76/101.28; code 113.09/141.15; decodeMean 125.71; TTFTmean 152.7 ms
+  chat 225 st 284/808, code 299 st 730/1031, prefillDec 47 st 207/222 (steps, accepted/drafts)
+  loadavg 2.87/2.76/2.47; warnings 1, errors 0; DMA batch fallback to compute stream: yes
+- u3-fixed-r2: held 2.06 GiB, pinned 3547/10240 + slab 2458 (32 shadow) => res 58.6%
+  settled 715.09 MiB free vs 345.11 MiB target; io_uring yes; draft-window fixed (speculation depth 3)
+  prefill#1 3261.98 tok/s, decode 149.03; chat 82.98/106.83; code 131.51/166.59; decodeMean 127.39; TTFTmean 160.5 ms
+  chat 262 st 248/780, code 330 st 692/984, prefillDec 66 st 186/195 (steps, accepted/drafts)
+  loadavg 4.74/3.32/2.67; warnings 1, errors 0; DMA batch fallback to compute stream: yes
+- u3-adapt-r2: held 1.88 GiB, pinned 3547/10240 + slab 2584 (32 shadow) => res 59.9%
+  settled 698.16 MiB free vs 345.13 MiB target; io_uring yes; draft-window adaptive (speculation depth 3)
+  prefill#1 3253.01 tok/s, decode 163.76; chat 71.06/101.01; code 136.13/167.30; decodeMean 127.85; TTFTmean 156.6 ms
+  chat 262 st 248/780, code 330 st 692/984, prefillDec 66 st 186/195 (steps, accepted/drafts)
+  loadavg 5.84/3.76/2.84; warnings 1, errors 0; DMA batch fallback to compute stream: yes
+- u7-adapt-r2: held 1.64 GiB, pinned 3547/10240 + slab 2753 (32 shadow) => res 61.5%
+  settled 679.65 MiB free vs 346.60 MiB target; io_uring yes; draft-window adaptive (speculation depth 7)
+  prefill#1 3392.50 tok/s, decode 196.23; chat 70.37/99.60; code 151.35/158.42; decodeMean 135.19; TTFTmean 170.2 ms
+  chat 244 st 269/936, code 267 st 757/1347, prefillDec 41 st 213/244 (steps, accepted/drafts)
+  loadavg 5.20/3.81/2.89; warnings 1, errors 0; DMA batch fallback to compute stream: yes
+
+Aggregate comparison (mean of r1+r2 per contender):
+Metric                             u3-fixed     u3-adapt     u7-adapt   u3-adapt - fixed   u7-adapt - fixed
+-----------------------------------------------------------------------------------------------------------
+chat mean (tok/s)                     94.63        84.91        92.00        -9.72 (-10.3%)        -2.63 (-2.8%)
+code mean (tok/s)                    150.24       150.08       141.00        -0.16 (-0.1%)        -9.24 (-6.2%)
+prefillDec (tok/s)                   126.31       165.30       186.26       +38.99 (+30.9%)       +59.94 (+47.5%)
+overall decodeMean (tok/s)           123.21       127.05       130.45        +3.84 (+3.1%)        +7.24 (+5.9%)
+TTFTmean (ms)                        159.39       154.32       161.45              -5.07              +2.05
+prefill#1 (tok/s)                   3281.86      3271.92      3364.62        -9.94 (-0.3%)       +82.76 (+2.5%)
+
+Steps/acceptance aggregates (sum across the two rounds, steps / accepted / drafts):
+Contender                      chat                     code               prefillDec
+--------------------------------------------------------------------------------------
+u3-fixed            524 st 496/1560         660 st 1384/1968           132 st 372/390
+u3-adapt            524 st 496/1560         661 st 1386/1971           132 st 372/390
+u7-adapt            469 st 553/1744         566 st 1487/2378            88 st 420/466
+
+Draft-window telemetry (startup log):
+- u3-fixed: no --draft-window override; default fixed, speculation depth 3, block of 4 rows.
+- u3-adapt: 'I --draft-window adaptive with a block drafter: the block of 3 is proposed whole, and each sequence verifies the first min(D, its stop) of it'; 'draft depth: adaptive, 1..3; a sequence stops at the first draft emitted less than 10% of the time, and the depth moves at +2% at most every 8 steps'.
+- u7-adapt: same adaptive policy with ceiling 7: 'the block of 7 is proposed whole, and each sequence verifies the first min(D, its stop) of it'; 'draft depth: adaptive, 1..7'.
+- Runtime adaptive decisions are RAD_DEBUG only, so info logs have no per-step window trace; the bench script did not capture radiance:draft_window_mean. Effective drafts/step from metrics:
+    u3-fixed-r1: chat 2.98 drafts/st, 0.95 acc/st; code 2.98 drafts/st, 2.10 acc/st; prefillDec 2.95 drafts/st, 2.82 acc/st
+    u3-adapt-r1: chat 2.98 drafts/st, 0.95 acc/st; code 2.98 drafts/st, 2.10 acc/st; prefillDec 2.95 drafts/st, 2.82 acc/st
+    u7-adapt-r1: chat 3.59 drafts/st, 1.26 acc/st; code 3.45 drafts/st, 2.44 acc/st; prefillDec 4.72 drafts/st, 4.40 acc/st
+    u3-fixed-r2: chat 2.98 drafts/st, 0.95 acc/st; code 2.98 drafts/st, 2.10 acc/st; prefillDec 2.95 drafts/st, 2.82 acc/st
+    u3-adapt-r2: chat 2.98 drafts/st, 0.95 acc/st; code 2.98 drafts/st, 2.10 acc/st; prefillDec 2.95 drafts/st, 2.82 acc/st
+    u7-adapt-r2: chat 3.84 drafts/st, 1.10 acc/st; code 5.04 drafts/st, 2.84 acc/st; prefillDec 5.95 drafts/st, 5.20 acc/st
+- On u3 adaptive, effective drafts/step stayed at 3.00 on chat and prefillDec and 3.00 on code (one code#1 at 2.98), matching fixed u3,
+  so the adaptive policy did not shorten the window on these short 256-512 token tests at ceiling 3.
+- On u7 adaptive, the window dropped well below the ceiling 7: code 3.45/5.04 drafts/step (r1/r2), prefillDec 4.72/5.95,
+  chat 3.59/3.84; acceptance per step rose to 2.44/2.84 (code) and 4.40/5.20 (prefillDec), showing the adaptive policy actively trading depth for acceptance.
+
+Notes:
+- res% = (pinned + slab)/total routed experts from each server log (routed = 10240).
+- chat mean = mean(chat#1, chat#2); code mean = mean(code#1, code#2); prefillDec = prefill#1 decode tok/s;
+  decodeMean = mean of all 5 tests (server predicted_per_second); TTFTmean = mean of the 5 server ttft_ms.
+- All 6 runs emitted the same single W device memlock warning (RLIMIT_MEMLOCK 8.00 MiB inside the container despite
+  --ulimit memlock=-1:-1) and 0 errors; all report 'io_uring available'. Every run logged the DMA batch fallback to the compute stream.
+- Host is a shared desktop; load average rose from 2.26 (u3-fixed-r1) to 5.20 (u7-adapt-r2), so r2 runs were under heavier load.
+- Held VRAM varied 1.58-2.06 GiB, changing slab size and res% (like P3); comparisons should consider interleaving and per-round pairs.
+- Adaptive u3-adapt-r1 code#1 had slightly different draft counts (495 drafts/348 accepted/166 steps vs 492/346/165 for fixed);
+  all other u3-fixed/u3-adapt tests matched exactly. Generated code snippets were sane Python TTL LRU-cache implementations in all runs.
+- Host MemAvailable was ~26.0-26.2 GiB at 13:08 (below the ~26.3 GiB startup check for host-pool 20480 + vision towers + 4 GiB headroom).
+  Stale tmpfs scratch /tmp/l0xre-audit (1.6 GiB, untouched since Dec 14) was preserved at /home/vicio/.cache/f4p2-preserved-l0xre-audit
+  and removed from /tmp; MemAvailable rose to ~27.7 GiB and all 6 runs then passed startup with the unchanged configs.

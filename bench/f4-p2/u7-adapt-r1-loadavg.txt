@@ -1,0 +1,2 @@
+=== uptime before u7-adapt-r1 ===
+ 13:11:47 up 7 days, 19:03,  1 user,  load average: 2.87, 2.76, 2.47

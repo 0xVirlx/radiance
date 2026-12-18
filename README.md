@@ -166,6 +166,7 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 | [`docs/OPS.md`](docs/OPS.md) | Machine-checked op schema contract between arch plugins and kernel libraries |
 | [`docs/KERNELS.md`](docs/KERNELS.md) | Kernel libraries and running `rad-kbench` verification/benchmarks |
 | [`docs/ABBA.md`](docs/ABBA.md) | Balanced A/B pairing, the rig's measured noise floor, and the parked 12-pair protocol |
+| [`docs/BENCH.md`](docs/BENCH.md) | The `bench/` record: one directory per measured phase, with its script, config, logs and verdict |
 | [`docs/DIAGNOSE.md`](docs/DIAGNOSE.md) | Built-in `diagnose` self-measurement and `--autodiagnose` verification modes |
 | [`docs/DISAGG.md`](docs/DISAGG.md), [`docs/CPU-TAIL.md`](docs/CPU-TAIL.md) | Disaggregated prefill/decode pools and CPU-tail expert execution |
 | [`docs/QWEN4-35B.md`](docs/QWEN4-35B.md) | Qwen4-35B-A3B conversion, calibration, DFlash2 and serving guide |

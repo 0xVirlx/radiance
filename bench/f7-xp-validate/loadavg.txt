@@ -1,0 +1,9 @@
+=== uptime before xp validation ===
+ 23:23:13 up  8:36,  1 user,  load average: 1.48, 2.74, 2.51
+=== free -m before xp validation ===
+               total        used        free      shared  buff/cache   available
+Mem:           64093       14122       17117         602       37125       49970
+Swap:           8191         337        7854
+=== rocm-smi before xp validation ===
+GPU[0]		: VRAM Total Memory (B): 17163091968
+GPU[0]		: VRAM Total Used Memory (B): 5148946432

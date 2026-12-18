@@ -1,0 +1,22 @@
+=== timestamp before p1-main ===
+2026-12-17T23:42:02+01:00
+=== uptime before p1-main ===
+ 23:42:02 up 1 day,  8:55,  1 user,  load average: 3.37, 3.24, 3.23
+=== free -m before p1-main ===
+               total        used        free      shared  buff/cache   available
+Mem:           64093       15536       35340         371       17079       48556
+Swap:           8191        1249        6942
+=== vram_used_bytes before p1-main ===
+3545022464
+=== temps before p1-main ===
+edge: 54.0C
+junction: 60.0C
+mem: 58.0C
+=== timestamp after p1-main ===
+2026-12-17T23:42:33+01:00
+=== vram_used_bytes after p1-main ===
+3225272320
+=== temps after p1-main ===
+edge: 59.0C
+junction: 66.0C
+mem: 64.0C

@@ -1,0 +1,6 @@
+=== uptime before base-r1 ===
+ 14:02:27 up 7 days, 19:54,  1 user,  load average: 2.25, 2.94, 3.32
+=== free -m before base-r1 ===
+               total        used        free      shared  buff/cache   available
+Mem:           64093       33135       29053        6715       12061       30957
+Swap:           8191        8191           0

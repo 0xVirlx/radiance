@@ -1,0 +1,21 @@
+F3 Phase 1: Podman seccomp -- the packaged default profile vs deploy/compose/seccomp-radiance.json
+Date: 2026-12-16 09:34-09:40 (log timestamps)  Image: localhost/radiance:gfx1030
+Model: qwen4-35b-a3b-iq3r-v4 (IQ3R-v4, MTP u2). No bench script or YAML was saved for this phase.
+
+RECONSTRUCTED NOTE. No SUMMARY was written when these runs were made; this one is written from the
+logs and JSON during the migration to bench/ (F13). No number here is new.
+
+Question: can the server keep io_uring under a container seccomp profile, and what does it cost?
+  - default-*: Podman's packaged profile, defaultAction SCMP_ACT_ERRNO, errno 38 (ENOSYS); io_uring_setup,
+    io_uring_enter and io_uring_register are not listed, so the server loses io_uring.
+  - seccomp-*: deploy/compose/seccomp-radiance.json, the profile every later phase uses (now bench/
+    seccomp-radiance.json).
+  - seccomp-v2-*: the same profile after review, probed with real syscalls: io_uring_setup returns fd 3
+    and vmsplice/unshare/mount/reboot are refused, with CapEff 00000000800405fb and Seccomp: 2.
+
+Numbers: default-bench.log and seccomp-bench.log (same 1 warmup + chat/chat/code/prefill sequence),
+per-request timings in default-results.json and seccomp-results.json. Headline: chat #1 client TTFT
+258.3 ms (default) vs 192.1 ms (seccomp), chat #2 186.2 vs 181.3 ms, code #1 232.7 vs 182.4 ms.
+
+Outcome: the radiance profile keeps io_uring and is the one used from here on; every later phase logs
+"io_uring available".

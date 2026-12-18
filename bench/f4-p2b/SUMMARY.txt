@@ -1,0 +1,116 @@
+F4 Phase 2b confirmatory 3-pair interleaved A/B: u3-fixed vs u7-adapt (DFlash2 spec depth + adaptive window)
+Date: 2026-12-16  Image: localhost/radiance:gfx1030  Model: qwen4-35b-a3b-iq4r-v4-df2 (IQ4R-v4 DFlash2)
+Contenders (identical daily config + pin 0.35):
+  A u3-fixed: num-speculative-tokens 3 (fixed default draft-window)
+  B u7-adapt: num-speculative-tokens 7, draft-window: adaptive
+Settings: gpu-headroom-mib 256, vision-tower-placement ram, host-pool-mib 20480, ngram-placement disk,
+  kv-cache-dtype i8, max-model-len 4096, max-num-seqs 1, expert-profile /bench/qwen4-df2.eprof,
+  expert-pin-top 0.35; kernels libgfx1030,libavx,spechub; log info; no api-key-env.
+Interleave (start order alternated on pair 2):
+  pair1 u3-fixed-r1 -> u7-adapt-r1;  pair2 u7-adapt-r2 -> u3-fixed-r2;  pair3 u3-fixed-r3 -> u7-adapt-r3.
+  Identical Podman flags; /health wait 300 s; stop -t 120 + rm -f after every run.
+
+Run           held   res%  settled     io_uring  prefill#1   chat#1   chat#2   code#1   code#2  prefillDec  decodeMean  TTFTmean  chat steps/acc      code steps/acc      prefillDec steps/acc  loadavg(1/5/15)
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+u3-fixed-r1   2.03  58.8%  718.25MiB  yes         3253.43    85.50    32.62   143.51   160.39      126.30      109.67    160.7m  262 st 248/780      331 st 694/987      67 st 189/198         2.43/2.95/2.75
+u7-adapt-r1   1.75  60.8%  691.53MiB  yes         3306.18    69.06    94.82   135.69   164.60      143.32      121.50    154.8m  247 st 266/805      332 st 697/990      67 st 189/198         3.45/3.20/2.84
+u7-adapt-r2   1.51  62.4%  666.64MiB  yes         3110.85    40.12    52.59    86.32    27.09      221.44       85.51    215.0m  214 st 299/1078     275 st 745/1170     36 st 220/245         3.16/3.20/2.86
+u3-fixed-r2   1.39  63.3%  671.92MiB  yes         3030.19    74.56    94.44   129.46   125.21      127.15      110.16    156.7m  262 st 248/780      331 st 695/987      67 st 189/198         5.21/3.71/3.05
+u3-fixed-r3   1.33  63.7%  674.39MiB  yes         3180.41    50.24    93.27    50.29    80.08      112.26       77.23    150.2m  263 st 250/783      330 st 692/984      66 st 186/195         3.92/3.61/3.05
+u7-adapt-r3   1.30  63.9%  669.21MiB  yes         3343.16    47.36    88.75   147.01   117.62      170.81      114.31    150.4m  246 st 264/800      331 st 694/987      66 st 186/195         4.81/3.98/3.21
+
+Per-run details:
+- u3-fixed-r1: held 2.03 GiB, pinned 3547/10240 + slab 2479 (32 shadow) => res 58.8%
+  settled 718.25 MiB free vs 345.11 MiB target; io_uring yes; draft-window fixed (speculation depth 3); host MemAvailable 28869 MiB
+  prefill#1 3253.43 tok/s; decode 126.30; chat 85.50/32.62; code 143.51/160.39; decodeMean 109.67; TTFTmean 160.7 ms
+  chat 262 st 248/780, code 331 st 694/987, prefillDec 67 st 189/198 (steps, accepted/drafts)
+  loadavg 2.43/2.95/2.75; warnings 1, errors 0; DMA batch fallback to compute stream: yes
+- u7-adapt-r1: held 1.75 GiB, pinned 3547/10240 + slab 2679 (32 shadow) => res 60.8%
+  settled 691.53 MiB free vs 345.11 MiB target; io_uring yes; draft-window adaptive (speculation depth 7); host MemAvailable 29161 MiB
+  prefill#1 3306.18 tok/s; decode 143.32; chat 69.06/94.82; code 135.69/164.60; decodeMean 121.50; TTFTmean 154.8 ms
+  chat 247 st 266/805, code 332 st 697/990, prefillDec 67 st 189/198 (steps, accepted/drafts)
+  loadavg 3.45/3.20/2.84; warnings 1, errors 0; DMA batch fallback to compute stream: yes
+- u7-adapt-r2: held 1.51 GiB, pinned 3547/10240 + slab 2846 (32 shadow) => res 62.4%
+  settled 666.64 MiB free vs 345.12 MiB target; io_uring yes; draft-window adaptive (speculation depth 7); host MemAvailable 29363 MiB
+  prefill#1 3110.85 tok/s; decode 221.44; chat 40.12/52.59; code 86.32/27.09; decodeMean 85.51; TTFTmean 215.0 ms
+  chat 214 st 299/1078, code 275 st 745/1170, prefillDec 36 st 220/245 (steps, accepted/drafts)
+  loadavg 3.16/3.20/2.86; warnings 1, errors 0; DMA batch fallback to compute stream: yes
+- u3-fixed-r2: held 1.39 GiB, pinned 3547/10240 + slab 2937 (32 shadow) => res 63.3%
+  settled 671.92 MiB free vs 345.12 MiB target; io_uring yes; draft-window fixed (speculation depth 3); host MemAvailable 29398 MiB
+  prefill#1 3030.19 tok/s; decode 127.15; chat 74.56/94.44; code 129.46/125.21; decodeMean 110.16; TTFTmean 156.7 ms
+  chat 262 st 248/780, code 331 st 695/987, prefillDec 67 st 189/198 (steps, accepted/drafts)
+  loadavg 5.21/3.71/3.05; warnings 1, errors 0; DMA batch fallback to compute stream: no
+- u3-fixed-r3: held 1.33 GiB, pinned 3547/10240 + slab 2980 (32 shadow) => res 63.7%
+  settled 674.39 MiB free vs 345.10 MiB target; io_uring yes; draft-window fixed (speculation depth 3); host MemAvailable 29212 MiB
+  prefill#1 3180.41 tok/s; decode 112.26; chat 50.24/93.27; code 50.29/80.08; decodeMean 77.23; TTFTmean 150.2 ms
+  chat 263 st 250/783, code 330 st 692/984, prefillDec 66 st 186/195 (steps, accepted/drafts)
+  loadavg 3.92/3.61/3.05; warnings 1, errors 0; DMA batch fallback to compute stream: no
+- u7-adapt-r3: held 1.30 GiB, pinned 3547/10240 + slab 2997 (32 shadow) => res 63.9%
+  settled 669.21 MiB free vs 345.11 MiB target; io_uring yes; draft-window adaptive (speculation depth 7); host MemAvailable 29263 MiB
+  prefill#1 3343.16 tok/s; decode 170.81; chat 47.36/88.75; code 147.01/117.62; decodeMean 114.31; TTFTmean 150.4 ms
+  chat 246 st 264/800, code 331 st 694/987, prefillDec 66 st 186/195 (steps, accepted/drafts)
+  loadavg 4.81/3.98/3.21; warnings 1, errors 0; DMA batch fallback to compute stream: no
+
+Per-pair delta (u7-adapt - u3-fixed); pair 2 ran u7 first, pair 1/3 ran u3 first.
+Pair     held GiB    res%  settled MiB  prefill#1  chat mean  code mean  prefillDec  decodeMean  TTFTmean  chat steps  code steps  prefillDec st
+------------------------------------------------------------------------------------------------------------------------------------------------
+pair1       -0.28   +2.0%      -26.72     +52.75     +22.88      -1.81      +17.02      +11.83      -5.8         -15          +1             +0
+pair2       +0.12   -0.9%       -5.28     +80.66     -38.15     -70.63      +94.29      -24.65     +58.3         -48         -56            -31
+pair3       -0.03   +0.2%       -5.18    +162.76      -3.70     +67.13      +58.54      +37.08      +0.2         -17          +1             +0
+Held VRAM check per pair (absolute): pair1: u3 2.03 vs u7 1.75 (d -0.28 GiB); pair2: u3 1.39 vs u7 1.51 (d +0.12 GiB); pair3: u3 1.33 vs u7 1.30 (d -0.03 GiB)
+Settled free check per pair (absolute): pair1: u3 718.25 vs u7 691.53 MiB; pair2: u3 671.92 vs u7 666.64 MiB; pair3: u3 674.39 vs u7 669.21 MiB
+
+Aggregate comparison across the 3 pairs (mean and median of each contender; deltas u7 - u3):
+Metric                         u3 mean    u3 med   u7 mean    u7 med    d(mean)  d(median)   pair d1   pair d2   pair d3  mean pair d  med pair d
+-------------------------------------------------------------------------------------------------------------------------------------------------
+chat mean (tok/s)                71.77     71.76     65.45     68.05      -6.32      -3.70    +22.88    -38.15     -3.70        -6.32       -3.70
+code mean (tok/s)               114.83    127.33    113.05    132.31      -1.77      +4.98     -1.81    -70.63    +67.13        -1.77       -1.81
+prefillDec (tok/s)              121.90    126.30    178.52    170.81     +56.62     +44.51    +17.02    +94.29    +58.54       +56.62      +58.54
+overall decodeMean (tok/s)       99.02    109.67    107.11    114.31      +8.09      +4.64    +11.83    -24.65    +37.08        +8.09      +11.83
+TTFTmean (ms)                   155.85    156.73    173.40    154.83     +17.55      -1.90     -5.83    +58.27     +0.20       +17.55       +0.20
+prefill#1 (tok/s)              3154.68   3180.41   3253.40   3306.18     +98.72    +125.78    +52.75    +80.66   +162.76       +98.72      +80.66
+
+Percent deltas (mean of contender means; median-based):
+- chat mean (tok/s)            mean -6.32 (-8.8%)   median -3.70 (-5.2%)
+- code mean (tok/s)            mean -1.77 (-1.5%)   median +4.98 (+3.9%)
+- prefillDec (tok/s)           mean +56.62 (+46.4%)   median +44.51 (+35.2%)
+- overall decodeMean (tok/s)   mean +8.09 (+8.2%)   median +4.64 (+4.2%)
+- TTFTmean (ms)                mean +17.55 (+11.3%)   median -1.90 (-1.2%)
+- prefill#1 (tok/s)            mean +98.72 (+3.1%)   median +125.78 (+4.0%)
+
+Steps/acceptance aggregates (sum across all 3 runs, steps / accepted / drafts):
+Contender                      chat                     code               prefillDec
+--------------------------------------------------------------------------------------
+u3-fixed            787 st 746/2343         992 st 2081/2958           200 st 564/591
+u7-adapt            707 st 829/2683         938 st 2136/3147           169 st 595/638
+
+Host-noise diagnostics (per test: server decode tok/s, steps, accepted/step, ms per engine step):
+Run          chat#1 dec   st  ms/st | chat#2 dec   st  ms/st | code#1 dec   st  ms/st | code#2 dec   st  ms/st | pref#1 dec   st  ms/st
+---------------------------------------------------------------------------------------------------------------------------------------
+u3-fixed-r1       85.50  131   23.7 |      32.62  131   60.4 |     143.51  166   22.0 |     160.39  165   19.9 |     126.30   67   36.1
+u7-adapt-r1       69.06  116   32.9 |      94.82  131   21.2 |     135.69  166   23.2 |     164.60  166   19.2 |     143.32   67   32.4
+u7-adapt-r2       40.12  115   56.2 |      52.59   99   52.3 |      86.32  140   43.0 |      27.09  135  140.7 |     221.44   36   43.6
+u3-fixed-r2       74.56  131   27.0 |      94.44  131   21.2 |     129.46  166   24.6 |     125.21  165   25.2 |     127.15   67   36.3
+u3-fixed-r3       50.24  132   39.3 |      93.27  131   21.5 |      50.29  165   62.1 |      80.08  165   39.1 |     112.26   66   40.6
+u7-adapt-r3       47.36  115   48.0 |      88.75  131   22.5 |     147.01  166   21.4 |     117.62  165   26.8 |     170.81   66   28.5
+- Fixed u3 step/acceptance is deterministic across its 3 runs (chat#1 131-132 st 124-126 acc/390-393 drafts;
+  chat#2 131 st 124/390; code 165-166 st 346-349 acc/492-495 drafts; prefill 66-67 st 186-189 acc/195-198 drafts).
+  Its per-step latency still swings ~3x on identical step counts (code#1 22.0/24.6/62.1 ms/st in r1/r2/r3;
+  chat#2 60.4/21.2/21.5 ms/st), so collapsed decode tok/s there is host contention, not the contender.
+- u7-adapt-r2 is the most host-contaminated run (code#2 140.7 ms/st, chat#1 56.2 ms/st): its 27-86 tok/s decodes are not
+  contender effects (its steps/acceptance are the best of the u7 runs: chat#2 99 st 155 acc, code 135-140 st 369-376 acc).
+- Algorithmic (host-independent) signals: u7-adapt chat#1 consistently 115-116 st vs u3 131-132 (acc/st 1.22-1.25 vs 0.95);
+  code is 166 st on u7 r1/r3 (same 2.10 acc/st as fixed) but 135-140 st at 2.64-2.79 acc/st on r2; prefillDec 67/36/66 st vs 67/67/66.
+
+Notes:
+- res% = (pinned + slab)/total routed experts from each server log (routed = 10240); held is the VRAM already
+  held by the desktop/driver before the model, as reported at startup.
+- chat mean = mean(chat#1, chat#2); code mean = mean(code#1, code#2); prefillDec = prefill#1 decode tok/s;
+  decodeMean = mean of all 5 tests (server predicted_per_second); TTFTmean = mean of the 5 server ttft_ms.
+- All 6 runs emitted the single W device memlock warning and 0 errors; all report 'io_uring available'.
+- Draft-window startup telemetry:
+    u3-fixed: no --draft-window override; default fixed, depth 3, block of 4 rows.
+    u7-adapt: '--draft-window adaptive with a block drafter: the block of 7 is proposed whole, and each
+             sequence verifies the first min(D, its stop) of it'; 'draft depth: adaptive, 1..7'.
+- Host is a shared desktop and load rose across the session (see loadavg column and per-run host MemAvailable);
+  the interleave plus alternating start order on pair 2 is the guard against drift.

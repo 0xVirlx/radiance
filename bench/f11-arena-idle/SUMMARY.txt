@@ -1,0 +1,117 @@
+F11 arena idle fill: main @b8904ea4 vs base-r1, 9 runs, 2 reps each
+===================================================================
+
+Change under test: b8904ea4 "engine: run arena_tick and mover idle fill while idle"
+  - Engine::arena_tick(now, idle=true) in the idle step loop: after the 2 s hold the floor drops to
+    0 and each rank's Mover::idle_tick is driven (when the loan grew; at a 100 ms cadence when KV
+    lending is off).
+  - guard: `if (idle && arena_floor_ns_ == 0) return;`  (no cold fill before the first step).
+
+Images: base-r1 = localhost/radiance:gfx1030-base-r1 (008c3a0707fb)
+        main    = localhost/radiance:gfx1030-f11-p2, built from b8904ea4. NOTE: the tag now holds
+                  the second build (org.opencontainers.image.revision=f11-p2v2); the first build
+                  (run ids *-r1/*-r2 without -v2) was overwritten and its source is not recoverable.
+Config: /tmp/radiance-bench/f8-pair2/config.yaml (Qwen4-35B-A3B IQ4R-V4 DFlash2, tp1, 16 GB
+        gfx1030, host-pool 20480, num-spec 7, draft-window adaptive, expert-pin-top 0.35).
+Bench:  bench-f11.py, 2 warmups + 4 scenarios x (A | 3 s idle | B) x 2 reps, one container per run.
+        ctrl = arena already lent+filled, B short;  long_a = prefill 1320 + 1024 gen, then idle, B;
+        short_a = prefill 1320 + 64 gen (ends inside the 2 s hold), then idle, B;
+        prefill1_a = prefill 1320 + max_tokens 1 (no decode step at all), then idle, B.
+        A/B prompts: A = 1320 tokens, B = 56 tokens / 64 gen. Per-run /stats deltas per request.
+
+RUNS
+  base-gate   00:39   NO CONCLUYENTE (see below)
+  base-r1     00:59   base image
+  base-r2     01:01   base image
+  base-v2-r1  01:11   base image
+  base-v2-r2  01:15   base image
+  f11p2-r1    00:58   main, 1st build (no guard)
+  f11p2-r2    01:02   main, 1st build (no guard)
+  f11p2-v2-r1 01:12   main, 2nd build (guard)
+  f11p2-v2-r2 01:14   main, 2nd build (guard)
+
+=== base-gate: NOT CONCLUYENTE ===
+base-gate ran at 00:39; bench-f11.py was rewritten at 00:56 and no copy of the earlier revision
+exists (the bench dir is not versioned, the file was overwritten in place). What can be checked
+agrees with the later runs: same results schema, same 4 scenarios x 2 reps, same 2 warmups, same
+cadences (stats trace 26.5 ms, idle sampling 250 ms), and base-image behaviour (idle H2D +0,
+flex 0/0 -> 0/0, B pays 822-829 MiB). But the revision cannot be diffed, so the run is excluded
+from every statistic here. It would not change one: its short_a.B reads 152.9 ms and 824 MiB,
+at the top of the base range of the other four runs (128.6-152.9 ms) and 4 MiB above their
+743-820 MiB; both sit inside the spread those four runs show between themselves. Kept as a
+qualitative check only.
+
+=== MEDIANS, 2nd build vs base (base-v2-r1/r2 + f11p2-v2-r1/r2, N=4 each; rerun 00:39 excluded) ===
+cell             TTFT ms base -> main   per-request H2D MiB base -> main   note
+ctrl.B            94.6 -> 100.2            461 -> 491     same H2D both arms, bimodal: rep 1 (first
+                                                            request after the warmups) 858-882,
+                                                            rep 2 44-64. The cell where the change
+                                                            should do nothing, and it does nothing.
+long_a.A         385.4 -> 386.7           8335 -> 8239    big prefill: unchanged
+long_a.B         213.8 -> 135.4            434 -> 408     base median inflated by two stalls (see 4)
+short_a.A        365.7 -> 365.1           5511 -> 5429    A pays its own prefill, as before
+short_a.B        128.6 -> 114.8  (-10.8%)  779 ->  71     ** the cell this change exists for **
+prefill1_a.A     369.6 -> 374.7           5191 -> 5155    max_tokens 1: no decode step at all
+prefill1_a.B     118.9 ->  92.0  (-22.7%)  759 ->  36     ** the strongest cell; 44 MiB is the mean **
+idle cells (3 s): base H2D +0 MiB in all 16 idle cells of the accepted runs (main: +0 on ctrl,
+                  +15 on long_a); on short_a/prefill1_a idle, main pays +602..+693 MiB and flex
+                  0/0 -> ~630-665/708-738 MiB. The fill moved into the idle window, it was not
+                  removed.
+Four run-pairs (base-r*/base-v2-r* vs f11p2-r*/f11p2-v2-r*): prefill1_a.B improved in 4/4 (98.8,
+93.5, 108.7, 94.1 ms against 107.5-130.9 ms), short_a.B in 4/4 except the outlier below.
+
+=== THE GUARD (1st build vs 2nd build) ===
+The 1st build filled through the startup idle window too (arena_floor_ns_ == 0: no step has run, so
+the heat engine has no routing evidence). Same bench, same image lineage:
+                          1st build (no guard)   2nd build (guard)   base image
+  starved_slab, final            344 / 272            121 / 115       64-137
+  ctrl.B H2D MiB              1064 / 1070            866 / 867       858 / 882
+i.e. filling unranked experts promotes them into slab slots the prefill stager wants (the stager's
+`starved of a slab slot` line) and does not even save the first request's bytes. The guard skips
+exactly that window and restores parity with the base image. Documented in
+docs/IMPLEMENTATION.md ("The activation arena's loan, and what idle pays").
+
+=== 4. OUTLIER short_a.B, f11p2-v2-r2, rep 1 of 2 (rep=0 in the json): 383.94 ms -> NOT REPRODUCIBLE ===
+short_a.B of rep 1 read ttft 383.94 ms (server's own ttft 383.62 ms) against 106.5 ms for the same
+cell in rep 2 and 111.3-122.2 ms in the other main runs. What the trace says:
+  - time to the first expert dispatch: 291.1 ms, against 27.8-29.6 ms for every other short B.
+    The /stats trace is flat (no dispatch, no H2D, no promotion) until t=291 ms, then the first 40
+    layer dispatches, then TTFT at 383.9 ms: ~262 ms passed before any expert dispatch was counted.
+    That is consistent with a host-side wait (admission, a sync, or a page fault); the counter
+    trace alone cannot prove the card was idle, only that nothing was dispatched.
+  - it is not the arena fill: that was paid in the idle cell before it (idle H2D +658 MiB, flex
+    0/0 -> 659/708 MiB), and B's own H2D was 83 MiB with flex unchanged at 659 MiB until after its
+    first step. Nothing in this request's counters differs from the other B cells.
+  - the same class of stall (first dispatch at 60.6, 211.7 and 610.9 ms instead of ~29/103 ms)
+    appears in base-r1 rep 0 long_a.B (188.8 ms TTFT), base-v2-r2 rep 0 long_a.B (315.7 ms) and
+    base-v2-r1 rep 0 short_a.A (900.6 ms): it is present in the base image, so it is not
+    attributable to b8904ea4.
+  - incidence: 4 of 112 request arms across the 8 accepted runs (~3.6%), 1 of 16 short_a.B arms.
+  - leading hypothesis, not tested: every run logs one warning, "the pinned range 0x... (21.78 GiB)
+    could not be locked against swap (mlock2: Cannot allocate memory), RLIMIT_MEMLOCK is 8.00 MiB",
+    identical in base and main, and run-f11.sh's `--ulimit memlock=-1:-1` did not take under
+    rootless podman. A 3 s idle is exactly when the kernel may evict those swappable "pinned" pages,
+    and the next request's first touch would fault them back: a host stall of this shape and size.
+    Testable next time by fixing the memlock limit and reading /proc/<pid>/smaps_rollup, or by
+    checking Swap out/in in /proc/vmstat across the idle window.
+  - trigger: none reachable without another GPU run; no counter distinguishes it.
+Recorded as NOT REPRODUCIBLE and excluded from the medians above: with it (N=4) short_a.B main
+reads 114.8 ms, without it (N=3) 111.3 ms, i.e. -10.8% or -13.5% against the base 128.6 ms. It
+does not move the verdict, which is mechanism-based: counted bytes and the idle window, not a
+timing delta.
+
+=== VERDICT ===
+The change does what it claims, and it is visible by counting, not by timing: the same bytes move,
+in the idle window instead of on the next request's first step. Per-request H2D 779 -> 71 MiB
+(-90.9%) and 759 -> 36 MiB (-95.3%) with TTFT -10.8% and -22.7% on the two cells the fix targets;
+the control cell and both A cells unchanged; starved_slab back to the base image's level. Health,
+from the 9 server logs: 0 lines starting "E", 0 VM faults, 0 ring timeouts, 0 GPU resets, and 1
+line starting "W" per run (the mlock2 warning above, identical in base and main). Junction
+temperature and dmesg were not captured for these runs, so nothing is claimed about them. F11 is
+closed by mechanism: no ABBA re-measurement of the 5% is pending (see docs/ABBA.md: 12 pairs,
+~4.8 h, parked).
+
+=== FILES ===
+  config.yaml, run-f11.sh, bench-f11.py, seccomp-radiance.json, qwen4-df2.eprof
+  <run-id>-bench.log / -results.json / -server.log per run (9 runs)
+  base-gate-*: excluded (see above)

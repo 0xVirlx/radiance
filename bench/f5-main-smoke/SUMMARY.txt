@@ -1,0 +1,31 @@
+F5 main smoke + tok/s: localhost/radiance:gfx1030 rebuilt from main @ 1280e908
+Date: 2026-12-16  Image: localhost/radiance:gfx1030 (ID e95f5f246c4f, built 17:09 UTC)
+Config: deploy/compose/gfx1030-16g-daily.radiance.yaml (model qwen4-35b-a3b-iq4r-v4-df2, IQ4R-v4 DFlash2 u7 adaptive)
+Podman: --device=/dev/kfd --device=/dev/dri --group-add=keep-groups --security-opt label=disable
+  --security-opt seccomp=deploy/compose/seccomp-radiance.json --ipc=host --ulimit memlock=-1:-1 --network=host
+  -v /home/vicio/models/radiance/qwen4-35b-a3b-iq4r-v4-df2:/models:ro
+  -v deploy/compose/gfx1030-16g-daily.radiance.yaml:/etc/radiance/radiance.yaml:ro -e RADIANCE_API_KEY
+
+Boot: ready; io_uring available (line 246); loaded in 11.5 s; holding 11.80 GiB; warnings 1, errors 0
+  W: W device: the pinned range 0x7f76e4400000 (21.78 GiB) could not be locked against swap (mlock2: Cannot allocate memory), RLIMIT_MEMLOCK is 8.00 MiB; pinned rang...
+  already held 3.65 GiB; slab 4924 slots; settled 560.31 MiB free vs 345.12 MiB target
+
+Smoke (with bearer auth):
+  GET /v1/models -> HTTP 200 (model qwen4-35b-a3b-iq4r-v4-df2)
+  POST /v1/chat/completions -> HTTP 200 wall 1.518s; prompt 33 gen 64;
+    prefill 83.60 tok/s decode 56.11 tok/s ttft 395.2 ms
+
+F4 harness (bench-iq4r.py, same prompts: 2 chat x256, 2 code x512, 1 prefill x1298+256; /metrics deltas):
+  prefill#1   3070.92 tok/s (prompt 1298)
+  chat#1/#2   72.10 / 96.51 tok/s (mean 84.31)
+  code#1/#2   115.72 / 152.12 tok/s (mean 133.92)
+  prefillDec  132.02 tok/s
+  decodeMean  113.69 tok/s (mean of 5 decodes); TTFTmean 211.8 ms
+  prompt tok/s per request: chat 265.47/458.57, code 301.35/310.22, prefill 3070.92
+
+Caveat: host desktop held 3.65 GiB VRAM during this run (rocm-smi ~3.98 GiB used, no KFD PIDs;
+  f4-main-smoke at 12:55 UTC saw 2.54 GiB). Expert slab was 4924 slots vs prior runs' larger budgets;
+  tok/s numbers are valid for this baseline but lower-VRAM desktop conditions yield more experts.
+
+Artifacts: /tmp/radiance-bench/f5-main-smoke/{smoke.json,server.log,f5-main-smoke-bench.log,
+  f5-main-smoke-results.json,bench-iq4r.py,seccomp-radiance.json,loadavg.txt,SUMMARY.txt}

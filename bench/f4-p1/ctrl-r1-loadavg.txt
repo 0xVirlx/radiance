@@ -1,0 +1,2 @@
+=== uptime before ctrl-r1 ===
+ 13:00:52 up 7 days, 18:52,  1 user,  load average: 1.82, 1.89, 1.84

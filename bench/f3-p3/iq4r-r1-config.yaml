@@ -1,0 +1,24 @@
+server:
+  host: 0.0.0.0
+  port: 8000
+  kernels: libgfx1030,libavx,spechub
+  log: info
+
+memory:
+  gpu-headroom-mib: 256
+
+models:
+  qwen4-35b-a3b-iq4r-v4-df2:
+    model: /models/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    placement: expert_tiered
+    host-pool-mib: 20480
+    ngram-placement: disk
+    kv-cache-dtype: i8
+    max-model-len: 4096
+    max-num-seqs: 1
+    num-speculative-tokens: 3
+    vision-tower-placement: ram
+    expert-stats: /bench/qwen4-df2-stats-iq4r-r1.eprof
+    expert-profile: /bench/qwen4-df2.eprof
+    expert-pin-top: 0.35

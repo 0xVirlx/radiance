@@ -1,0 +1,132 @@
+F8 pair2: main @61343d2a vs base-r1 — 6 balanced AB/BA pairs (12 sequential arms)
+Schedule: AB, BA, BA, AB, AB, BA (30s cooldown, active GPU watchdog)
+Images: base-r1=localhost/radiance:gfx1030-base-r1 (008c3a0707fb), main=localhost/radiance:gfx1030 (a6696ca7f033)
+Config: identical to F7 (/tmp/radiance-bench/f8-pair2/config.yaml)
+
+=== STABILITY & SAFETY ===
+Arms: 12/12 | Server E lines: 0 | Server W lines: 12 | Server fault hits: 0 | dmesg fault hits: 0 | Max peak junction: 107.0 C
+
+=== PER-ARM STRUCTURAL & SYSTEM OVERVIEW ===
+RunID        VRAM_b  held  slab   pin  starv  readm  xpPlan xpDrop rests peakC decMean   pref#1   TTFT
+------------------------------------------------------------------------------------------------------
+p1-base-r1     4.19     -   783     -      -   2017   14265   6797     1  93.0  102.40  2821.70  251.5
+p1-main        3.30     -  1527     -      -   2203   10068   4923     1  98.0  124.22  3164.68  225.3
+p2-base-r1     2.71     -  1845     -      -   1982    9637   4761     1  98.0  133.29  3267.40  188.7
+p2-main        3.04     -  1714     -      -   2434   10161   5204     1  93.0  112.10  3237.44  196.6
+p3-base-r1     2.57     -  1933     -      -   1995    9590   4986     1 102.0  132.83  3259.83  184.0
+p3-main        2.80     -  1854     -      -   2365    9793   5006     1  99.0  120.60  3090.68  191.6
+p4-base-r1     2.27     -  2192     -      -   1969    9529   5031     1 105.0  140.29  3313.42  176.3
+p4-main        2.14     -  2286     -      -   1994    8954   4732     1 107.0  141.95  3321.90  169.8
+p5-base-r1     2.06     -  2297     -      -   1973    8889   4683     1 106.0  143.41  3319.53  169.4
+p5-main        1.93     -  2438     -      -   2079    8446   4422     1 104.0  143.57  3340.17  164.9
+p6-base-r1     1.62     -  2611     -      -   1963    8432   4439     1 103.0  137.02  3200.54  162.5
+p6-main        1.71     -  2590     -      -   1908    8005   4008     1 104.0  130.66  3399.16  165.0
+
+=== PER-CELL DECODE (server predicted_per_second, tok/s) — ALL 6 PAIRS (N=6) ===
+Cell         base med(IQR)      main med(IQR)      med Δ (IQR)        mean Δ [95% t-CI]          mean %Δ [95% t-CI]       W/L   perm-p
+----------------------------------------------------------------------------------------------------------------------------------
+chat#1        91.18 ( 7.56)      85.70 ( 7.19)      -2.27 ( 6.27)      -1.15 [-12.17, +9.86]  -0.11% [-15.23,+15.02%]  1/5   0.7812
+chat#2       101.07 ( 1.64)     100.38 ( 6.45)      -3.53 (12.04)      +0.30 [-15.61,+16.21]  +2.06% [-17.43,+21.56%]  2/4   0.9688
+code#1       146.03 ( 2.18)     130.97 (16.03)     -10.39 (16.72)      -6.30 [-18.78, +6.18]  -3.92% [-13.17,+5.33%]  2/4   0.2500
+code#2       164.19 ( 4.66)     157.67 (25.60)      -1.73 (27.72)      -6.04 [-30.82,+18.74]  -3.22% [-18.99,+12.54%]  3/3   0.5938
+prefill#1    174.68 (22.04)     166.68 (38.89)      -3.02 (15.99)      -0.24 [-18.87,+18.40]  +0.93% [-12.45,+14.31%]  3/3   1.0000
+
+=== AGGREGATES — ALL 6 PAIRS (N=6) ===
+Metric           base med(IQR)      main med(IQR)      med Δ (IQR)        mean Δ [95% t-CI]          mean %Δ [95% t-CI]       W/L   perm-p
+--------------------------------------------------------------------------------------------------------------------------------------
+chat_mean          95.79 ( 4.82)      95.13 ( 7.09)      -3.35 ( 7.06)     -0.43 [-13.60,+12.75]  +1.02% [-16.21,+18.24%]  2/4   0.9375
+code_mean         155.09 ( 2.70)     141.95 (20.52)      -5.92 (21.59)     -6.17 [-23.85,+11.51]  -3.55% [-15.76,+8.65%]  3/3   0.4375
+prefillDec        174.68 (22.04)     166.68 (38.89)      -3.02 (15.99)     -0.24 [-18.87,+18.40]  +0.93% [-12.45,+14.31%]  3/3   1.0000
+decodeMean        135.16 ( 6.52)     127.44 (17.62)      -3.10 (12.05)     -2.69 [-18.07,+12.70]  -1.19% [-14.52,+12.14%]  3/3   0.7500
+decodeMean_cli    135.16 ( 6.53)     127.45 (17.62)      -3.09 (12.05)     -2.74 [-18.02,+12.54]  -1.25% [-14.44,+11.95%]  3/3   0.7500
+prefill#1_toks   3263.61 (86.55)    3279.67 (152.73)     +14.56 (174.48)    +61.94 [-128.20,+252.08]  +2.19% [-4.21,+8.59%]  4/2   0.4375
+TTFTmean_ms       180.15 (16.39)     180.69 (29.15)      -0.99 (12.38)     -3.20 [-16.59,+10.19]  -1.15% [-7.06,+4.75%]  3/3   0.6875
+
+=== PER-PAIR DECODE DETAIL (decodeMean & per-cell Δ = main - base-r1) ===
+Pair   Order  VRAM_b(A/B)    held(A/B)    slab(A/B)     chat#1 Δ  chat#2 Δ  code#1 Δ  code#2 Δ  pref#1 Δ  decMean Δ  decMean %Δ
+p1     AB     4.19/3.30     None/None    783/1527      +18.51    +27.65    +11.15    +24.02    +27.81     +21.83     +21.32%
+p2     BA     2.71/3.04     None/None   1845/1714      -11.29    -15.40    -14.30    -41.03    -23.93     -21.19     -15.90%
+p3     BA     2.57/2.80     None/None   1933/1854       -8.71     -5.18    -14.83    -24.40     -8.02     -12.23      -9.20%
+p4     AB     2.27/2.14     None/None   2192/2286       -0.90     -9.17     +4.86     +4.17     +9.36      +1.66      +1.19%
+p5     AB     2.06/1.93     None/None   2297/2438       -1.44     -1.89     -6.48     +8.64     +1.99      +0.16      +0.11%
+p6     BA     1.62/1.71     None/None   2611/2590       -3.09     +5.78    -18.21     -7.64     -8.63      -6.36      -4.64%
+
+=== SUBGROUP CHECK: HIGH/TRANSITION BASAL (p1-p3) vs LOW BASAL (p4-p6) ===
+-- p1-p3 (VRAM 2.6-4.2 GiB) --
+  chat_mean        base=  93.75 main=  89.39 meanΔ= +0.93 (+3.75%) medΔ= -6.95 W/L=1/2
+  code_mean        base= 154.36 main= 134.75 meanΔ= -9.90 (-5.49%) medΔ=-19.61 W/L=1/2
+  prefillDec       base= 162.75 main= 147.49 meanΔ= -1.38 (+1.34%) medΔ= -8.02 W/L=1/2
+  decodeMean       base= 132.83 main= 120.60 meanΔ= -3.86 (-1.26%) medΔ=-12.23 W/L=1/2
+  prefill#1_toks   base=3259.83 main=3164.68 meanΔ=+47.96 (+2.02%) medΔ=-29.95 W/L=1/2
+  TTFTmean_ms      base= 188.69 main= 196.57 meanΔ= -3.56 (-0.70%) medΔ= +7.63 W/L=2/1
+-- p4-p6 (VRAM 1.6-2.3 GiB) --
+  chat_mean        base=  99.81 main=  97.88 meanΔ= -1.78 (-1.71%) medΔ= -1.66 W/L=1/2
+  code_mean        base= 156.80 main= 161.31 meanΔ= -2.44 (-1.62%) medΔ= +1.08 W/L=2/1
+  prefillDec       base= 187.25 main= 191.38 meanΔ= +0.91 (+0.53%) medΔ= +1.99 W/L=2/1
+  decodeMean       base= 140.29 main= 141.95 meanΔ= -1.51 (-1.11%) medΔ= +0.16 W/L=2/1
+  prefill#1_toks   base=3313.42 main=3340.17 meanΔ=+75.92 (+2.36%) medΔ=+20.64 W/L=3/0
+  TTFTmean_ms      base= 169.39 main= 164.98 meanΔ= -2.84 (-1.61%) medΔ= -4.49 W/L=1/2
+
+=== PREFILL & TTFT PER-CELL (ALL 6 PAIRS) ===
+-- PREFILL tok/s --
+  chat#1     base= 397.23(42.06) main= 366.83(62.04) medΔ= -12.72 mean%Δ= -4.92% [-16.72,+6.87%] W/L=2/4 p=0.4688
+  chat#2     base= 495.43(100.49) main= 494.80(157.56) medΔ= +22.72 mean%Δ= +6.44% [-10.04,+22.91%] W/L=4/2 p=0.4062
+  code#1     base= 361.77(60.32) main= 384.18(110.07) medΔ=  +6.49 mean%Δ= +7.49% [-10.21,+25.18%] W/L=3/3 p=0.3750
+  code#2     base= 374.09(52.39) main= 377.15(87.64) medΔ=  -8.97 mean%Δ= -1.54% [-6.46,+3.38%] W/L=2/4 p=0.5625
+  prefill#1  base=3263.61(86.55) main=3279.67(152.73) medΔ= +14.56 mean%Δ= +2.19% [-4.21,+8.59%] W/L=4/2 p=0.4375
+-- TTFT ms --
+  chat#1     base= 145.35(17.78) main= 156.52(23.01) medΔ=  +3.78 mean%Δ= +5.75% [-8.41,+19.91%] W/L=4/2 p=0.3438
+  chat#2     base= 113.92(22.89) main= 114.84(36.78) medΔ=  -3.76 mean%Δ= -4.55% [-17.27,+8.18%] W/L=2/4 p=0.6250
+  code#1     base= 124.90(19.00) main= 118.35(35.98) medΔ=  -1.56 mean%Δ= -5.25% [-18.98,+8.49%] W/L=3/3 p=0.4062
+  code#2     base= 120.95(15.98) main= 120.56(27.81) medΔ=  +3.11 mean%Δ= +1.74% [-3.27,+6.74%] W/L=4/2 p=0.3125
+  prefill#1  base= 398.39(10.66) main= 396.52(18.70) medΔ=  -1.70 mean%Δ= -1.86% [-7.82,+4.11%] W/L=2/4 p=0.4688
+-- DRAFT ACC % --
+  chat#1     base=  33.20( 1.10) main=  32.38( 1.71) medΔ=  -1.33 mean%Δ= -1.19% [-9.52,+7.15%] W/L=1/5 p=0.6562
+  chat#2     base=  29.82( 2.81) main=  32.55( 8.38) medΔ=  +3.74 mean%Δ= +9.41% [-11.36,+30.18%] W/L=4/2 p=0.3750
+  code#1     base=  59.69( 8.63) main=  59.66( 2.83) medΔ=  -4.39 mean%Δ= +1.08% [-17.65,+19.80%] W/L=2/4 p=0.9375
+  code#2     base=  65.40(12.93) main=  67.61(17.12) medΔ=  -1.78 mean%Δ= +7.77% [-21.35,+36.88%] W/L=3/3 p=0.5938
+  prefill#1  base=  88.52( 2.13) main=  88.60( 1.99) medΔ=  -0.14 mean%Δ= -0.13% [-4.89,+4.64%] W/L=3/3 p=0.8438
+-- STEPS --
+  chat#1     base= 111.00( 3.75) main= 110.50( 1.75) medΔ=  +0.00 mean%Δ= +0.56% [-4.34,+5.47%] W/L=2/2 p=1.0000
+  chat#2     base= 119.00( 3.75) main= 112.00( 5.75) medΔ=  -4.50 mean%Δ= -0.14% [-15.78,+15.50%] W/L=2/4 p=0.7812
+  code#1     base= 130.50( 8.75) main= 131.50(18.00) medΔ=  -7.00 mean%Δ= -3.28% [-12.42,+5.86%] W/L=2/4 p=0.3750
+  code#2     base= 138.50(13.75) main= 126.50(19.75) medΔ=  -7.50 mean%Δ= -5.62% [-26.15,+14.91%] W/L=2/3 p=0.5625
+  prefill#1  base=  41.00( 3.00) main=  41.50( 3.25) medΔ=  -0.50 mean%Δ= -1.31% [-21.03,+18.41%] W/L=3/3 p=0.7500
+
+=== POOLED BY PROMPT TYPE (chat N=12, code N=12, prefill N=6) ===
+chat     (N=12) base= 96.81(IQR 12.64) main= 94.10(IQR 13.97) medΔ= -2.49(IQR  9.60) mean%Δ=+0.98% [-9.12,+11.07%]
+code     (N=12) base=151.79(IQR 17.73) main=143.75(IQR 25.57) medΔ= -7.06(IQR 21.48) mean%Δ=-3.57% [-11.03,+3.89%]
+prefill  (N= 6) base=174.68(IQR 22.04) main=166.68(IQR 38.89) medΔ= -3.02(IQR 15.99) mean%Δ=+0.93% [-12.45,+14.31%]
+
+VERDICT (decode): SIN DIFERENCIA DETECTABLE; INCONCLUSO BAJO ~8,7%
+(no detectable difference; inconclusive under ~8.7%).
+
+- Resolution floor: 1,96 SE of the paired delta on decodeMean is 8,7% of the base median (paired
+  SD 14,7 tok/s -> SE 5,99 tok/s -> +/-12,0 tok/s of the 135,16 tok/s median; 2 SE would be 8,9%).
+  No effect smaller than that can be claimed from this design, and its absence cannot be claimed
+  either: this run does not say "tie", it says "under the floor".
+- All 6 pairs (N=6/cell): decodeMean base med 135.16 (IQR 6.52) vs main med 127.44 (IQR 17.62) tok/s;
+  paired med D -3.10 (IQR 12.05) tok/s; paired mean D -2.69 tok/s [-18.07, +12.70]
+  (-1.19% [-14.52%, +12.14%]), W/L 3/3, perm p=0.750.
+- POSITION BIAS: the arm that ran second in each pair was faster in 6/6 pairs, +10.6 tok/s on
+  average (t = 2.74, df = 5; sign test 6/6, p = 0.031). Per-pair D decodeMean: AB +21.83 / +1.66 /
+  +0.16, BA -21.19 / -12.23 / -6.36. The bias is the size of the effect being sought, so this
+  dataset cannot separate the change from the order it ran in.
+- Low-VRAM settled regime (p4-p6, VRAM 1.62-2.27 GiB, held 1.85-2.44 GiB, slab 2192-2611) mixes 2 AB
+  with 1 BA, which is exactly the mix in which the order term cancels: its paired med D +0.16 tok/s
+  (decodeMean base med 140.29 vs main med 141.95) is that cancellation, not evidence of parity.
+  Same for pure step latency ms/step: base 25.03 vs main 24.86 (-0.7%), inside the floor.
+- The ANCOVA's covariate is collinear with position: slab_slots rose monotonically through the
+  suite (783 -> 2611), so it tracks order, not arm: in every AB pair the second arm held more slab
+  (783/1527, 2192/2286, 2297/2438) and in every BA pair less (1845/1714, 1933/1854, 2611/2590).
+  The fit itself is is_main = -5.39 +/- 9.76 tok/s (t=-1.25, ns, R2=0.738 with slab_slots): it
+  controls the covariate that position already explains, not the position term this run resolves.
+- Desktop VRAM eviction naturally reached ~1.6-2.3 GiB by p4-p6; decode stayed inside the floor, so
+  the desktop basal does not hide a decode win larger than ~8.7%: nothing beyond that is tested
+  here, and no nocturnal window is justified on this evidence.
+- Structural wins confirmed 6/6: hw_queues 330.63 -> 265.32 MiB (-65.3 MiB), F6 XpStats resting
+  active 6/6, 0 errors/faults/resets.
+- Not re-measured: the mechanism this pair was meant to time is settled by counted bytes elsewhere
+  (F11: arena fill moved off the request path, H2D 779 -> 71 MiB, TTFT -10.8%). The design that
+  would settle a ~5% decode delta is docs/ABBA.md in the repo: A B B A within each pair, 12 pairs,
+  ~4.8 h GPU. Parked until a 5% is worth 5 h.

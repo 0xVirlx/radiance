@@ -1,0 +1,6 @@
+=== uptime before f4p3-r1 ===
+ 14:03:04 up 7 days, 19:54,  1 user,  load average: 2.59, 2.97, 3.32
+=== free -m before f4p3-r1 ===
+               total        used        free      shared  buff/cache   available
+Mem:           64093       33092       29870        6700       11272       31000
+Swap:           8191        8191           0

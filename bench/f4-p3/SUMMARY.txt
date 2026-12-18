@@ -1,0 +1,69 @@
+F4 Phase 3: VRAM queue accounting A/B on RX 6900 XT 16GB (gfx1030)
+Date: 2026-12-16  A=localhost/radiance:gfx1030  B=localhost/radiance:gfx1030-f4p3 (feat/f4-vram-queue-accounting)
+Model: qwen4-35b-a3b-iq4r-v4-df2 (IQ4R-v4 DFlash2)
+Config (identical for A and B): gpu-headroom-mib 256, vision-tower-placement ram, host-pool-mib 20480,
+  ngram-placement disk, kv-cache-dtype i8, max-model-len 4096, max-num-seqs 1, num-speculative-tokens 7,
+  draft-window adaptive, expert-profile /bench/qwen4-df2.eprof, expert-pin-top 0.35; kernels libgfx1030,libavx,spechub; log info.
+Interleave: base-r1 -> f4p3-r1 -> f4p3-r2 -> base-r2 (AB-BA); identical Podman flags; /health 300s; stop -t 120 + rm -f.
+base image: original localhost/radiance:gfx1030 build (image ID 008c3a0707fb, now tagged localhost/radiance:gfx1030-base-r1;
+  the gfx1030 tag was rebuilt to main@1280e908 at 17:09 UTC). f4p3 image: localhost/radiance:gfx1030-f4p3 (3692457739af).
+
+STATUS: COMPLETE -- all 4 runs clean (base-r1, f4p3-r1, f4p3-r2, base-r2).
+  base-r2 attempt 1 (14:05) aborted by GPU hang; after host reboot, retry succeeded (old log kept as base-r2-hang-server.log).
+
+Run         held hw_queues claimable      pinned  slab  res%     settled H2D GiB D2H GiB slab-starved readmissions prefill#1 chat mean code mean prefillDec decodeMean TTFTmean            loadavg
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+base-r1     2.22    330.61     12.40  3547/10240  2346 57.5% 769.64MiB   12.00    4.64           62         2188   3244.35     90.25    149.28     155.57     126.93   178.6m 2.25/2.94/3.32
+f4p3-r1     1.95    265.32     12.73  3547/10240  2582 59.9% 753.77MiB   11.29    5.03          121         2089   3378.76     76.33    136.34     182.05     121.48   163.0m 2.59/2.97/3.32
+f4p3-r2     1.66    265.34     13.02  3547/10240  2784 61.8% 741.14MiB   10.79    4.24           62         2026   3279.06     71.10    151.51     148.67     118.78   760.0m 3.06/3.08/3.34
+base-r2     3.81    330.59     10.80  3547/10240  1213 46.5% 572.28MiB   13.67    4.07          142         2034   3039.93     66.51     92.24     124.78      88.45   237.9m 1.96/2.51/2.77
+
+Per-run details:
+- base-r1: held 2.22 GiB, hw_queues 330.61 MiB, claimable 12.40 GiB, pinned 3547/10240 + slab 2346 (32 shadow) => res 57.5%
+  settled 769.64 MiB free vs 345.11 MiB target; H2D 12.00 GiB, D2H 4.64 GiB; slab-starved 62, readmissions 2188
+  prefill#1 3244.35 tok/s; chat mean 90.25 (83.61/96.90); code mean 149.28 (135.75/162.81); prefillDec 155.57; decodeMean 126.93; TTFTmean 178.6 ms
+  loadavg 2.25/2.94/3.32; warnings 1, errors 0
+  settled line: card 0 settled at 769.64 MiB free against 345.11 MiB (the 256.00 MiB --gpu-headroom-mib and 89.11 MiB kept for the step staging and for what is built on first use). The split accounted for it: neither pool could address another byte, which is the `unusable` line of the VRAM budget above.
+- f4p3-r1: held 1.95 GiB, hw_queues 265.32 MiB, claimable 12.73 GiB, pinned 3547/10240 + slab 2582 (32 shadow) => res 59.9%
+  settled 753.77 MiB free vs 345.12 MiB target; H2D 11.29 GiB, D2H 5.03 GiB; slab-starved 121, readmissions 2089
+  prefill#1 3378.76 tok/s; chat mean 76.33 (73.40/79.26); code mean 136.34 (129.01/143.67); prefillDec 182.05; decodeMean 121.48; TTFTmean 163.0 ms
+  loadavg 2.59/2.97/3.32; warnings 1, errors 0
+  settled line: card 0 settled at 753.77 MiB free against 345.12 MiB (the 256.00 MiB --gpu-headroom-mib and 89.12 MiB kept for the step staging and for what is built on first use). The remaining free VRAM is lazy/first-use reservations (resident scratch, lazy queues, kernel workspace) not yet materialized at startup.
+- f4p3-r2: held 1.66 GiB, hw_queues 265.34 MiB, claimable 13.02 GiB, pinned 3547/10240 + slab 2784 (32 shadow) => res 61.8%
+  settled 741.14 MiB free vs 345.13 MiB target; H2D 10.79 GiB, D2H 4.24 GiB; slab-starved 62, readmissions 2026
+  prefill#1 3279.06 tok/s; chat mean 71.10 (53.39/88.81); code mean 151.51 (143.65/159.37); prefillDec 148.67; decodeMean 118.78; TTFTmean 760.0 ms
+  loadavg 3.06/3.08/3.34; warnings 1, errors 0
+  settled line: card 0 settled at 741.14 MiB free against 345.13 MiB (the 256.00 MiB --gpu-headroom-mib and 89.13 MiB kept for the step staging and for what is built on first use). The remaining free VRAM is lazy/first-use reservations (resident scratch, lazy queues, kernel workspace) not yet materialized at startup.
+- base-r2: held 3.81 GiB, hw_queues 330.59 MiB, claimable 10.80 GiB, pinned 3547/10240 + slab 1213 (32 shadow) => res 46.5%
+  settled 572.28 MiB free vs 345.11 MiB target; H2D 13.67 GiB, D2H 4.07 GiB; slab-starved 142, readmissions 2034
+  prefill#1 3039.93 tok/s; chat mean 66.51 (68.52/64.50); code mean 92.24 (92.68/91.79); prefillDec 124.78; decodeMean 88.45; TTFTmean 237.9 ms
+  loadavg 1.96/2.51/2.77; warnings 1, errors 0
+  settled line: card 0 settled at 572.28 MiB free, against 345.11 MiB (the 256.00 MiB --gpu-headroom-mib and 89.11 MiB kept for the step staging and for what is built on first use)
+
+Per-pair delta (f4p3 - base):
+Pair     held GiB hw_queues MiB claimable GiB   slab    res%  d_slab+held/1.516  settled MiB  H2D GiB  D2H GiB slab-starved readmissions  prefill#1  chat mean  code mean prefillDec decodeMean  TTFTmean
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+pair1       -0.27        -65.29         +0.33   +236   +2.3%             +53.63      -15.87    -0.71    +0.39          +59          -99    +134.41     -13.92     -12.94     +26.49      -5.45     -15.6
+pair2       -2.15        -65.25         +2.22  +1571  +15.3%            +118.76     +168.86    -2.88    +0.17          -80           -8    +239.13      +4.59     +59.28     +23.89     +30.33    +522.1
+
+VRAM-normalized slab-slot gain = delta_slab + (delta_held_MiB / 1.516), using raw held-VRAM delta:
+- pair1: delta_slab +236, delta_held -0.27 GiB (-276.5 MiB) => normalized gain +53.63 slab slots
+- pair2: delta_slab +1571, delta_held -2.15 GiB (-2201.6 MiB) => normalized gain +118.76 slab slots
+
+Failures / checks:
+- Clean runs (base-r1, f4p3-r1, f4p3-r2, base-r2): 0 E lines, 0 OOM, 1 W each (the usual mlock warning).
+- base-r2 retried on the original base image (008c3a0707fb) after host reboot; completed cleanly:
+  settled line uses the old base image's 'free, against' wording (no lazy/first-use explanation).
+- CAVEAT pair2: host desktop held 3.81 GiB VRAM ('already held') during base-r2 vs base-r1 2.22,
+  f4p3-r1 1.95, f4p3-r2 1.66 GiB (rocm-smi 3.98 GiB used, no KFD PIDs). Pair2's base budget was 2.15 GiB
+  smaller (slab 1213 vs 2346/2582/2784); pair2 performance deltas are confounded by baseline VRAM. pair1 is clean.
+- New settled-memory message verified in BOTH f4p3 server logs: 'The remaining free VRAM is lazy/first-use
+  reservations (resident scratch, lazy queues, kernel workspace) not yet materialized at startup.'
+- base-r1 (base image) settled line is the old wording: 'The split accounted for it: neither pool could
+  address another byte, which is the `unusable` line of the VRAM budget above.'
+- base-r1 attempt 1 crashed at ~14:01:28 with HSA_STATUS_ERROR_MEMORY_FAULT in moe_iqr_kernel (amdgpu
+  gfxhub page fault at 0x8000000000); preserved in base-r1-crash-server.log / base-r1-crash-bench.log; retry succeeded.
+- base-r2 attempt 1 (14:05) aborted by GPU hang: amdgpu fence fallback timers expired on sdma0/1/2/3, gfx_0.0.0 and vcn_dec_0;
+  sdma0 timeout + ring reset attempt; PCIe AER Correctable and Uncorrectable (Non-Fatal) CmpltAbrt/UnsupReq;
+  radiance watchdog 'device has advanced nothing for 60 s' -> fatal exit. Log preserved as base-r2-hang-server.log;
+  after host reboot the base-r2 retry above completed cleanly.

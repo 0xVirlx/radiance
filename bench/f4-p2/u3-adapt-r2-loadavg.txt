@@ -1,0 +1,2 @@
+=== uptime before u3-adapt-r2 ===
+ 13:12:52 up 7 days, 19:04,  1 user,  load average: 5.84, 3.76, 2.84

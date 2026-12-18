@@ -1,0 +1,14 @@
+F4 main smoke: localhost/radiance:gfx1030 on main after the F4 integration
+Date: 2026-12-16 12:54-12:55 (log timestamps)  Model: qwen4-35b-a3b-iq4r-v4-df2
+
+RECONSTRUCTED NOTE. No SUMMARY was written when this smoke was run; this one is written from the
+logs and JSON during the migration to bench/ (F13). No number here is new.
+
+Not a benchmark: one chat request ("Write a Python one-liner to reverse a list", max_tokens 64,
+temperature 0) against the integrated image, to prove the built server serves at all.
+  - check.log: the daily compose YAML it was given -- model qwen4-35b-a3b-iq4r-v4-df2 = /models/...rad, tp 1.
+  - server.log: boot and load of that model on gfx1030.
+  - smoke.json: HTTP 200, wall 4.855 s, system_fingerprint radiance-2.9.0, usage and the completion.
+  - response.raw: the same response as it came off the socket.
+
+It is kept beside f5-main-smoke because it fixes the baseline the F5 tok/s smoke is read against.
