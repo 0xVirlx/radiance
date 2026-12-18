@@ -388,16 +388,17 @@ slots whatever the ranking says. The strict version -- a share for every class t
 is left open on purpose: no profile is known to satisfy it, and turning the boot fill off for the
 ones that do not would be a change the phase is not allowed to measure.
 
-Second, and this one was the reviewed code's own wording rather than its behaviour: `fill_room_bytes`
-was documented as a lower bound on the loan's unheld room, and it is not one. It subtracts the
-*adaptive* turnover (`turn_now`), the accounting in `Engine::xflex_tick` before the floor subtracted
-the *configured* one (`n_turn`), and a pool smaller than the slab leaves slots free with nothing to
-fill them; so the fill's figure can sit above the older one, and a growth gate on it alone would
-defer a growth the code before the floor made. The gate now takes the smaller of the two
-(`configured_turnover_bytes()` is the older figure, restored), which is the same statement the code
-made before -- do not grow while the fill still wants room -- with the newer, per-class measurement
-only where it is the stricter side. `xflex_cap_` is 0 in this configuration, so no measured boot ran
-the path either way.
+Second, `fill_room_bytes` -- what `Engine::xflex_tick` gates a growth of the loan on -- was an
+estimate with two holes. It subtracted the *adaptive* turnover (`turn_now`) where the accounting
+before the floor subtracted the *configured* one (`n_turn`), so it could sit above the older figure;
+and it counted free slots regardless of whether anything was left to put in them, so a pool smaller
+than the slab left it positive for the life of the run and the loan would never grow again -- a
+stall, not a fill. It now takes three bounds: the free slots past the working reserve and the
+turnover slots, the free slots past the class's floor, and the units the class has left to promote
+(`Mover::promotable_slots`: pooled, movable, not in flight). The gate takes the smaller of that and
+the pre-floor figure, restored as `configured_turnover_bytes()`, so it blocks only where the code
+before the floor also blocked, and a class with nothing to promote reads as no room. `xflex_cap_` is
+0 in this configuration, so no measured boot ran the path in either direction.
 
 **What the next phase inherits as an open decision.** The only lever the measurements left is the
 prefill's own swap policy -- bound a step's proposals by the slab's free slots, or drain before
