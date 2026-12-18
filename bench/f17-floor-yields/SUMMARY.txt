@@ -20,11 +20,12 @@ WHY THE FLOOR CANNOT YIELD ANYTHING WORTH HAVING
 `MoverConfig::fill_floor` stops the fill at `max(n_work + turn_now, fill_floor)` free slots of a
 class. On this model the routed experts' class has `n_work` 32 and the engine sets the floor to
 `2 * RAD_PLACE_MOVES_PER_STEP` = 128, so the floor is the binding term exactly while `turn_now <
-96`. `turn_now` is `max(turnover_floor, 3 * demand_mean)` (`turnover_floor` 32, the mean over the
-swaps the engine lately proposed): before the first dispatch it is 32 and the floor binds, and
-after one request's steps the mean is a full move budget a step, 64, which puts `turn_now` at its
-cap of 160 -- a reserve of 192 slots, above the 128 the floor asks for, and `max()` never picks the
-floor again. The recall of the arena's loan happens at the mid-run 1320-token prefill, after the
+96`. `turn_now` is `max(turnover_floor, 3 * demand_mean)` capped at `n_turn` -- or all of them
+while a starved promotion is recent (`turn_boost_`) -- with `turnover_floor` 32 and `demand_mean`
+the mean over the swaps the engine lately proposed: before the first dispatch the mean is 0 and
+`turn_now` is 32, so the floor binds; after one request's steps the mean is a full move budget a
+step, 64, three of which is 192 and capped to the class's 160 -- a reserve of 192 slots, above the
+128 the floor asks for, and `max()` never picks the floor again. The recall of the arena's loan happens at the mid-run 1320-token prefill, after the
 boot. The floor it spends there was already not binding.
 
 The mid-run idle fill measures that from outside, and the three arms agree to within 4 MiB: 497.8

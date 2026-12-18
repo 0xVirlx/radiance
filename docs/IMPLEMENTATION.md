@@ -303,9 +303,10 @@ change is on branch `f17-lever` and is not delivered.
 
 **Why it cannot move it is in the expression, not in the noise.** The floor stops the fill at
 `max(n_work + turn_now, fill_floor)`, `n_work` is 32 and the floor is 128, so the floor is the
-binding term only while `turn_now < 96`. `turn_now` follows `3 * demand_mean`, and one request's
-steps propose a full move budget a step, so it sits at its 160-slot cap afterwards: the reserve is
-then 192 slots and `max()` never picks the floor again. The floor is a *boot window* reserve, and
+binding term only while `turn_now < 96`. `turn_now` follows `3 * demand_mean` up to the class's
+`n_turn` (all of them while a starved promotion is recent), and one request's steps propose a full
+move budget a step, so it sits at its 160-slot cap afterwards: the reserve is then 192 slots and
+`max()` never picks the floor again. The floor is a *boot window* reserve, and
 the recall it was told to yield to happens at the mid-run prefill, when it was not binding: the
 three arms' idle fills after that prefill agree to 4 MiB (497.8 F15, 497.1 F16, 500.9 with the floor
 spent), where a floor still holding 128 slots would leave 194 MiB more of the loan empty.
