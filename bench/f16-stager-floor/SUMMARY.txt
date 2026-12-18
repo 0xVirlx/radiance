@@ -3,53 +3,70 @@ F16 stager floor: the boot fill stops where the first request's swaps land
 
 VERDICT
 -------
-F15's fill cost the first request 64 starved promotions, and the cost is gone: `starved_slab` on
+F15's fill cost the first request 64 starved promotions, and that cost is gone: `starved_slab` on
 the first request of the process is 0 in all four boots of the change, against 64 [64-64] in every
-F15 boot and 0 without any fill. The fill is 558 MiB [555-560] at `/stats` before that request
-instead of 654 [652-657]: 96 MiB of the fill is what the burst spends, and it is spent on the
-experts the request routes to, not on the profile's tail -- the first request still reads 424 MiB
-of H2D [415-427] against F15's 395 [378-401] and base's 869 [858-893], and finds 96.4% of its
-routed experts resident [96.39-96.52] against F15's 96.5% and base's 95.7%.
+F15 boot and 0 without any fill. The fill is 559 MiB [555-563] at `/stats` before that request
+instead of 656 [649-661]: 97 MiB of the fill is now the room the burst lands in, and the request
+fills it on its own routing, so what it reads is 411 MiB of H2D [409-442] against F15's 383
+[369-399] and base's 863 [835-884], with 96.5% of its routed experts resident [96.26-96.52]
+against F15's 96.5% and base's 95.8%.
 
-So the phase does not meet "boot fill >= ~600 MiB" literally: 600 MiB is one row up the same
-curve (a floor of 96 slots, 611 MiB) and it still starves 32 times. The sweep below is that curve,
-measured in five boots on one image: each free slot the fill leaves is worth exactly one promotion
-of the burst, and there are 64 of them between F15 and zero. The choice this phase made is
-zero starvation at 558 MiB, because the fill's value is the first request's H2D and its hit rate,
-and both are intact.
+**The cost moved, and the verdict has to say where.** The same 64 units reappear in a mid-run
+1320-token prefill: 56 [55-62] starved there, against 24 [19-39] in F15 and 0 in base. Over the
+whole process the change is still a net reduction -- 56 [55-62] starved against F15's 88 [83-103]
+and base's 12.5 [12-31] -- but it moves starvation out of the first token's path into a step that
+is already 4.5 GiB of staging behind the link, and no counter here says whether those are the same
+experts.
 
-TTFT is not claimed and not resolvable here: base's own first-request median reads 460 ms
-[272-1087] in this suite against 276 ms in the first run of it, and both F15 and F16 have boots
-with 1.8 s stalls in the same cell (seed-b1a 1853.7 ms, seed-b2b 1862.3 ms, floor 197.7-406.0).
+**The phase does not meet "boot fill >= ~600 MiB" and says so with the arithmetic.** The fill and
+the reserve are the same slots: the loan that the fill draws from is fixed, so leaving room for the
+burst is exactly what the fill does not take. A request's first two decode steps propose a full
+move budget each (64 + 64), and a slot a promotion took comes back two to three dispatches later,
+so 128 free slots is what zero starvation needs. At a floor of 128 slots the fill reads 564 MiB and
+starves 0; at a floor of 96 slots it reads 611 MiB and starves 32; F15's floor of 32 reads 661 MiB
+and starves 64. 600 MiB of fill is a floor near 100 slots, i.e. 32 starvations. This phase ships
+zero starvation at 559 MiB because the fill's value -- the first request's H2D and its hit rate --
+survives at that depth; a later phase that wants 600 MiB back has to buy it in starvations.
+
+TTFT is not claimed and not resolvable here: base's own first-request median reads 618 ms
+[255-2728] in this suite, with one boot whose client-side TTFT (2728.2 ms) is more than a second
+above the server's own timing (1482.0 ms) for the same token.
 
 WHY THE FILL LOSES THE SLOTS (and why a floor, of all things, is what gets them back)
 -----------------------------------------------------------------------------------
-Measured with a traced build (RADIANCE_F16_TRACE on the same code, one boot; the numbers are the
-mover's own counts, not the bench's):
+The count that matters is in the code and in the boot's own files, and one traced boot of F15's
+tree (the branch's base commit plus trace lines, one boot; **not archived**, and its dispatch
+numbers are labelled as such below) showed the sequence:
 
   dispatch 0  idle   free 491 -> fill 427 -> free 64      (the boot fill: 32 shadow + 32 turnover)
   dispatch 1  prefill of 56 tokens: 0 swaps proposed     free 64
   dispatch 2  decode: 64 promotions land                 free 0
   dispatch 3  decode: 64 promotions proposed, 0 land     starved_slab 64
 
-64 free slots is what `balance` leaves: `n_work` (32 shadow slots) plus `n_turn` -- but under
-`MoverConfig::turnover_adaptive` only at its *floor*, 32 slots, because the kept-free count follows
-the swaps `swap_demand` has lately asked for, and before the first dispatch it has been asked for
-nothing. A request's prefill credits every routed layer at once, so the heat engine proposes a
-full move budget (64) for the next two or three dispatches, while the slots a promotion took come
-back only when that promotion's predecessor's quarantine clears, two to three dispatches later.
-Two budgets in, the slab is empty and the third dispatch's proposals are the ones F15 counted.
+The archived half of that: every seed boot's `stats_at_ready` reads `flex_mib` 650 of a
+`flex_cap_mib` of 699-708, i.e. 48-49 MiB, or 32 slots of 1.52 MiB, free in the lent range; the
+server's own banner in every seed log says "2930 slab slots (32 shadow, up to 160 more kept free
+out of a loan as swaps ask for them)"; the same log says "64 moves a step"; and
+`MoverConfig::turnover_adaptive` starts the kept-free count at `turnover_floor`, 32 slots, because
+before the first dispatch `swap_demand` has been asked for nothing. 32 + 32 = 64 free slots, and one
+decode step spends them.
 
-The floor the phase adds is exactly that arithmetic: 2 x the move budget, 128 slots. It is a floor
-on the fill's room only (Mover::balance), so nothing is dropped to rebuild it -- the drain's target
-is still the working plus turnover reserve -- and it does not add to the reserve once demand makes
-that larger (`max(n_work + turn_now, floor)`), which is why the mid-run idle fills are unchanged
-(one1.idle: F16 497 MiB against F15's 496).
+A promotion's slot comes back only when the slot the same swap demoted finishes its quarantine,
+two to three dispatches later (an event recorded behind the publish on the compute stream), so the
+reserve has to cover the burst, not the steady state. `MoverConfig::fill_floor` is that reserve: the
+fill stops where `max(n_work + turn_now, fill_floor)` free slots are, per class, each class's floor
+bounded by half the slots it covers so that a class smaller than the floor still fills. It is a
+floor on the fill's room only -- the drain's target is still the working plus turnover reserve, so
+no resident is dropped to rebuild it -- and it is not added to the reserve once demand raises that
+above it. `Engine::load_weights` sets it to `2 * RAD_PLACE_MOVES_PER_STEP`: two dispatches at the
+full move budget, which is what a request's first steps propose before their quarantine clears.
 
 WHAT THE FLOOR COSTS (`sweep-floor.sh`, one image, five boots, 30 s between them)
 -----------------------------------------------------------------------------
 `RADIANCE_F16_FLOOR` on the sweep image reads the floor from the environment (branch
-`f16-floor-sweep`, `0cab3ea1`, which is the phase's engine commit plus that line; not for merge).
+`f16-floor-sweep`, `0cab3ea1`, which is the phase's engine commit plus that one line; not for
+merge). Its floor is the same number the shipped code applies -- half of the routed experts' covered
+slots is over 1800, far above either value below -- so the curve is not re-run on the final tip.
 
   floor  fill MiB  fill prom  1st starv  1st H2D  1st prom   hit %  run starv  run H2D MiB
       0       661        437         64      390       257   96.37         94        11800
@@ -60,36 +77,40 @@ WHAT THE FLOOR COSTS (`sweep-floor.sh`, one image, five boots, 30 s between them
 
   floor   the free slots the fill leaves, in slots of the routed experts' class (1.52 MiB each).
           A floor at or under the working plus turnover reserve (64 slots here) changes nothing,
-          which is why 32 and 64 sit on F15's row; 96 is the nearest 600 MiB point; 128 is the
-          two move budgets this phase ships.
+          which is why 32 and 64 sit on F15's row; 96 is the nearest 600 MiB point; 128 is the two
+          move budgets this phase ships.
   fill     `stats_at_ready.h2d_mib`, `dispatches` 0 in all five.
   1st      the first request of the process: its own `/stats` deltas, `hit % = routed_res/routed`.
   run      the whole process' `/stats` at exit.
 
-The 5-boot curve is noisy on the columns the arms do not separate (run starv at floor 32 reads
-above floor 0, which the 12-boot suite does not reproduce); the fill and the first request's
-starvation are monotone and exact in every boot of both.
+The columns the sweep separates are the fill and the first request's starvation, and both ends are
+exact: the burst is 64 slots, so 0, 32 and 64 of them come back one for one, and the 128-slot row
+takes it to zero. The intermediate rows sit between: 651 to 654 MiB for floors 32 to 64 is one
+boot each and no trend. The rest of the table is a five-boot sample and is quoted from the 12-boot
+suite, not from here.
 
 WHAT WAS RUN (images, script, config)
 -------------------------------------
   base    localhost/radiance:gfx1030-f11-p2   image cb729a79aa46, label revision `f11-p2v2`
-          (F11's shipped build: no seed inside the boot window)
+          (F11's shipped build: nothing fills inside the boot window)
   seed    localhost/radiance:gfx1030-f15      image 08454cfa99d4, label revision `efccbe71`
           (F15: the seeded boot fill, no free-slot floor)
-  floor   localhost/radiance:gfx1030-f16      image e0b0eee0a63a, label revision `fe5f943a`
+  floor   localhost/radiance:gfx1030-f16      image 52e5908461ae, label revision `d91bc3a8`
           (this phase: the same fill, stopping at its floor)
   sweep   localhost/radiance:gfx1030-f16sw    image dfbbc2316c78, label revision `0cab3ea1`
           (the sweep image: floor from the environment, not for merge)
-  image IDs and labels per boot: `<run>-image-labels.json`; the revision is also in
-  `<run>-sysinfo.txt`. The image was built from `fe5f943a`, the branch's tip: the commits after it
-  hold this directory and the two docs.
+  The image identifiers above are what `podman inspect --format {{.Image}}` returned for the
+  container of the first boot of each arm, printed by run-f16.sh as it started it; the archived
+  `<run>-image-labels.json` carries the revision only, and `<run>-sysinfo.txt` repeats it. The 12
+  boots ran the branch's tip `d91bc3a8`; the commits after it hold this directory and the two docs.
 
   script   bench-f16.py    F15's script unchanged in its cells: one `boot` cell per process (the
                             first request after 3 s of idle, no warmup before it) and two `one1`
-                            cells (a 1298-token prefill at `max_tokens: 1`, 3 s of idle, then the
+                            cells (a 1320-token prefill at `max_tokens: 1`, 3 s of idle, then the
                             short request), plus per-request and per-idle `/stats` deltas
   driver   drive-f16.sh    blocks of `base seed floor floor seed base`, 2 blocks, one container at a
-                            time, 30 s cooldown: 12 boots, 4 per image, every arm at every position
+                            time, 30 s cooldown: 12 boots, 4 per image, each arm at two mirrored
+                            positions of its block
   run      run-f16.sh      one boot: watchdog armed before the first request, desktop VRAM read
                             before the arm, `/health` gate, bench-f16.py, stop, dmesg tail
   config   config.yaml     F11's config, byte for byte (`diff` empty against
@@ -100,88 +121,90 @@ WHAT WAS RUN (images, script, config)
 THE BOOT CELL, 4 BOOTS AN ARM (`<run>-results.json.gz`)
 ------------------------------------------------------
   run      fill MiB  promos  B.h2d  B.stream  B.promo  B.starved  hit %   TTFT ms (client/server)
-  base-b1a      0.0       0    870      1981      573        0     95.71  1086.8 / 1086.5
-  base-b1b      0.0       0    893      2093      588        0     95.47   378.1 /  377.8
-  base-b2a      0.0       0    869      1970      572        0     95.74   541.5 /  541.1
-  base-b2b      0.0       0    858      1887      565        0     95.92   272.2 /  271.8
-  seed-b1a    653.7     432    378      1519      249       64     96.44  1853.7 / 1847.3
-  seed-b1b    656.7     434    401      1661      263       64     96.40   370.2 /  369.9
-  seed-b2a    653.7     432    396      1637      260       64     96.46   308.2 /  307.9
-  seed-b2b    652.2     431    393      1624      258       64     96.49  1862.3 / 1861.9
-  floor-b1a   558.4     369    427      1652      280        0     96.42   308.1 /  307.7
-  floor-b1b   556.9     368    425      1648      279        0     96.43   249.8 /  249.5
-  floor-b2a   555.3     367    415      1610      272        0     96.52   406.0 /  405.7
-  floor-b2b   559.9     370    422      1668      277        0     96.39   197.7 /  196.6
+  base-b1a      0.0       0    884      2043      582        0     95.58  2728.2 / 1482.0
+  base-b1b      0.0       0    863      1920      568        0     95.84   338.8 /  338.4
+  base-b2a      0.0       0    864      1935      569        0     95.81   254.8 /  254.4
+  base-b2b      0.0       0    835      1778      549        0     95.83   896.9 /  896.1
+  seed-b1a    661.3     437    375      1642      245       64     96.41   258.4 /  258.0
+  seed-b1b    655.2     433    399      1657      262       64     96.41   206.4 /  206.0
+  seed-b2a    656.7     434    390      1619      257       64     96.49   214.1 /  213.8
+  seed-b2b    649.2     429*   369      1531      244       64     96.65   439.4 /  439.0
+  floor-b1a   562.9     372    442      1730      290        0     96.26   291.6 /  291.3
+  floor-b1b   559.9     370    409      1615      267        0     96.47   410.0 /  409.7
+  floor-b2a   558.4     369    409      1593      267        0     96.51   648.9 /  647.2
+  floor-b2b   555.3     367    413      1607      271        0     96.52   275.8 /  275.4
 
-  fill      `stats_at_ready.h2d_mib` (dispatches 0 in all 12); promos likewise at ready.
+  fill      `stats_at_ready.h2d_mib` (dispatches 0 in all 12); promos likewise at ready, except
+            seed-b2b's `*`: its `/stats` at ready caught the fill with its last promotions not yet
+            retired (256 there, 429 at the idle sample 3 s later, which is what the column lists;
+            649.2 MiB is 428 slots at the class's 1.52 MiB).
   B.*       the first request of the process, a 56-token prompt with `max_tokens: 64`: its own
             `/stats` deltas, `hit % = routed_res / routed`.
-  TTFT      client SSE first chunk and the server's own `ttft_ms`; they agree to 6 ms.
+  TTFT      client SSE first chunk and the server's own `ttft_ms`. They agree to 0.5 ms in eleven
+            of the twelve, and base-b1a separates them by 1246 ms (a stall).
 
 Medians of four boots, `[min-max]`:
 
   arm    fill MiB          fill promos    B.h2d MiB      B.stream MiB   B.promo    B.starved
-  base   0                0              869 [858-893]  1976 [1887-2093]  573     0 [0-0]
-  seed   654 [652-657]    432            395 [378-401]  1631 [1519-1661]  259    64 [64-64]
-  floor  558 [555-560]    368            424 [415-427]  1644 [1610-1668]  278     0 [0-0]
+  base   0                0              863 [835-884]  1928 [1778-2043]  569     0 [0-0]
+  seed   656 [649-661]    433            383 [369-399]  1631 [1531-1657]  251    64 [64-64]
+  floor  559 [555-563]    370            411 [409-442]  1611 [1593-1730]  269     0 [0-0]
 
-  B.starved is the whole of F15's cost and the whole of this phase: 64, 64, 64, 64 in the seed
-  arm and 0, 0, 0, 0 in the floor arm; neither arm's band touches the other's.
-  F16's first request pays 29 MiB more H2D than F15's and 445 less than base's, and promotes 19
-  more units than F15 and 295 fewer than base: what the floor gives up is the tail of the fill,
-  and the request buys it back on its own routing.
+  B.starved is F15's cost and the subject of this phase: 64, 64, 64, 64 in the seed arm and 0, 0,
+  0, 0 in the floor arm; neither arm's band touches the other's.
+  F16's first request pays 28 MiB more H2D than F15's and 452 less than base's, and promotes 18
+  more units than F15's 251 and 300 fewer than base's 569: what the floor gives up is the tail of
+  the fill, and the request buys it back on its own routing.
 
 THE MID-RUN CELLS (`one1`, after a 3 s idle)
 --------------------------------------------
   cell        arm    H2D MiB (med [min-max])  starved (med [min-max])  promo   hit %
-  one1.A      base   4738 [4567-4869]          0 [0-0]                  0       98.5
-  one1.A      seed   4482 [4428-4571]          30 [21-37]               0       98.9
-  one1.A      floor  4463 [4409-4488]          57 [55-59]               0       98.9
-  one1.B      base   313 [250-328]             21 [10-30]               205     92.9
-  one1.B      seed   264 [206-284]             0 [0-0]                  174     92.8
-  one1.B      floor  307 [289-313]             0 [0-0]                  203     92.7
-  one1#2.A    base   4744 [4583-4909]          0 [0-0]                  0       97.8
-  one1#2.A    seed   4554 [4515-4621]          0 [0-0]                  0       97.9
-  one1#2.A    floor  4592 [4529-4627]          0 [0-0]                  0       97.8
-  one1#2.B    base   90 [83-133]              0 [0-0]                  50      89.5
-  one1#2.B    seed   84 [54-109]              0 [0-0]                  48      90.0
-  one1#2.B    floor  90 [67-129]              0 [0-0]                  51      90.0
+  one1.A      base   4637 [4593-4812]          0 [0-0]                  0       98.7
+  one1.A      seed   4571 [4387-4647]          24 [19-39]               0       98.6
+  one1.A      floor  4478 [4415-4570]          56 [55-62]               0       98.7
+  one1.B      base   315 [307-319]             12 [12-31]               204     93.0
+  one1.B      seed   259 [213-291]             0 [0-0]                  170     91.8
+  one1.B      floor  309 [250-322]             0 [0-0]                  203     91.7
+  one1#2.A    base   4638 [4623-4812]          0 [0-0]                  0       97.7
+  one1#2.A    seed   4609 [4484-4736]          0 [0-0]                  0       97.5
+  one1#2.A    floor  4633 [4526-4686]          0 [0-0]                  0       97.8
+  one1#2.B    base   89 [56-94]                0 [0-0]                  48      89.6
+  one1#2.B    seed   70 [24-89]                0 [0-0]                  42      91.7
+  one1#2.B    floor  76 [32-100]               0 [0-0]                  46      90.7
 
   cell        arm    idle fill MiB (med)  idle promos (med)
-  one1.idle   base   694                  522
-  one1.idle   seed   496                  362
-  one1.idle   floor  497                  335
-  one1#2.idle base   533                  416
-  one1#2.idle seed   549                  427
-  one1#2.idle floor  580                  447
+  one1.idle   base   689                  520
+  one1.idle   seed   496                  360
+  one1.idle   floor  499                  336
+  one1#2.idle base   516                  405
+  one1#2.idle seed   553                  430
+  one1#2.idle floor  584                  450
 
-  `one1.A` is a 1320-token prefill: `arena_step` recalls the arena's loan for a step that size, so
-  the slab's lent slots go back to the arena and a promotion has nowhere to land. Every seed and
-  floor boot starves there and no base boot does, because base has no fill to shrink: 21-37 units
-  in the seed arm against 55-59 in the floor arm. **That is the change's cost, and it is the same
-  arithmetic as its win**: 96 MiB of experts that the boot fill no longer promotes are experts the
-  prefill's own swaps then look for while the slab is at its smallest. The floor does not touch the
-  mid-run idle fill (one1.idle 497 against 496), because there `turn_now` is still at the value the
-  request's demand left it at and the floor's `max()` does not bite.
+  `one1.A` is the 1320-token prefill, and this is where the change's cost sits: `arena_step` recalls
+  the arena's loan for a step that size (the boot config's flex usage drops from ~700 MiB to
+  15.16 MiB in every arm), and a promotion then has nowhere to land. Base starves 0 there with no
+  fill of its own to shrink; F15's fill has 24 [19-39] that its own presence caused, and this
+  change's 56 [55-62]. The counters do not say whether these are the units the floor left in the
+  pool; the mechanism says the pool is 97 MiB deeper, and the prefill's own swaps look there.
+  The floor does not touch the mid-run idle fill (one1.idle 499 against F15's 496): after a request
+  `turn_now` is still at the value its demand left it, so the floor's `max()` does not bite.
 
-  `one1.B`'s H2D is bimodal in all three arms (base 250-4869 MiB across the cell's A and B, seed
-  206-4571, floor 289-4488): the mid-run idle fill is a single shot per floor drop, as F15
-  recorded, and the cell cannot compare arms. It is kept, not used.
+  The mid-run cells are bimodal, as F15 recorded, and cannot compare the arms: their own spreads are
+  wider than any difference between arms, and a single boot's `one1.B` H2D ranges 213-322 MiB while
+  F15 measured 36 MiB and 5 GiB on the same cell in different boots. They are kept and not used for
+  a verdict.
 
 THE WHOLE PROCESS, CUMULATIVE `/stats` AT EXIT
 ----------------------------------------------
-  arm    H2D MiB                stream MiB           staged MiB            promotions     starved
-  base   11983 [11599-12310]    10621 [10464-11084]   8939 [8876-9303]      1761 [1749-1793]  23 [10-30]
-  seed   11470 [11375-11614]    10690 [9727-11275]    9076 [8490-9261]      1554 [1535-1625]  94 [85-101]
-  floor  11495 [11379-11612]    10848 [10435-11013]   8734 [8729-8901]      1641 [1626-1735]  56 [55-59]
+  arm    H2D MiB                stream MiB           staged MiB            promotions       starved
+  base   11750 [11618-12163]    10732 [10152-11310]  9081 [9022-9430]      1764 [1716-1806] 12.5 [12-31]
+  seed   11622 [11160-11842]    10719 [9621-10754]   9016 [8736-9230]      1722 [1602-1727] 88 [83-103]
+  floor  11496 [11379-11753]    10562 [9970-11137]   9008 [8831-9146]      1682 [1610-1723] 56 [55-62]
 
-  Starvation over the run: base 10-30, seed 85-101 (64 of it in the boot window), floor 55-59
-  (none of it in the boot window). The change moves F15's 64 out of the first request and pays
-  55-59 in the big prefill instead: a net reduction of 39 units a boot on this suite's cells, with
-  the difference that the boot window's starvation happened in the first token's path and the
-  prefill's happens in a step already 4.5 GiB of staging behind the link.
-  Process H2D is unchanged between seed and floor within the bands (11470 against 11495 MiB), and
-  base's is 500 MiB higher.
+  Starvation over the run: base 12.5 [12-31], seed 88 [83-103] (64 of it in the boot window),
+  floor 56 [55-62] (none of it in the boot window): 32 fewer starved units a boot than F15, all of
+  the difference made by moving F15's 64 out of the first request and paying 32 of them in the
+  prefill cell. Process H2D is 126 MiB lower than F15's median and 254 lower than base's.
 
 HEALTH
 ------
@@ -189,26 +212,30 @@ HEALTH
   pinned range (`<run>-server.log.gz`). No `E ` lines in any of the 12 bench boots.
 - One `E ` burst in the sweep, `sweep-f128`: `a synchronisation has seen no queue advance for 5 s`,
   in `one1.B`, whose TTFT is 20.2 s. It is F15's unexplained stall family (F15: base-b2b 7913 ms,
-  seed-b2a 1176 ms; this suite's bench boots have 1086.8 ms in base and 1853.7/1862.3 in seed), it
+  seed-b2a 1176 ms; this suite's bench boots have 2728.2 ms in base-b1a and 896.9 in base-b2b), it
   recovered, and the boot completed. The evidence is in `sweep-f128-server.log.gz`.
-- No GPU fault of any kind: `grep -ilE "ring .*timeout|GPU reset|VM_L2|kfd.*(fault|reset)"` over all
-  17 `*-dmesg-tail.log.gz` matches nothing. `WATCHDOG_ABORT` never appeared; the watchdog was armed
-  before the first request in every boot.
-- Peak junction 92-100 °C (`<run>-peak-temp.txt`). The desktop's VRAM was read before every arm and
-  read 0.76-1.07 GiB across the 17 (`f16-driver.log`); the container's own use is in `<run>-host.txt`.
+- No GPU fault signature in any dmesg tail: `grep -ilE "ring .*timeout|GPU reset|VM_L2|kfd.*
+  (fault|reset)"` over all 17 `*-dmesg-tail.log.gz` matches nothing, which is not the same as a
+  proof that nothing faulted. `WATCHDOG_ABORT` never appeared; the watchdog was armed before the
+  first request in every boot.
+- Peak junction 61-100 °C over the 17 boots (`<run>-peak-temp.txt`; the lows are the arms that
+  finished before the card warmed). The desktop's VRAM was read before every arm and read
+  0.73-1.07 GiB across the 17 (`f16-driver.log`); the container's own use is in `<run>-host.txt`.
   Host load 3.2-10.4 on 20 threads across the 17 boots (`<run>-host.txt`).
 
 EXCLUSIONS
 ----------
-The first run of the 12-boot suite (04:30-04:42, images `gfx1030-f16` = c48d2481beb2 from
-`ec259ffb`, the code before the review's fixes) is **deleted, not archived**: it was superseded by
-the run below and kept no copy. Its numbers are quoted nowhere in this file. The review of that
-commit found two defects (an absolute floor that could leave a small class unfillable, and the
-fleet's growth check not counting the floor); both are fixed in `fe5f943a`, whose image this suite
-ran. For this model and config neither fix changes a number: the floor (128) is under half the
-routed experts' covered slots (1809), and the fleet loan path is off (`xflex_cap_` 0).
+Two earlier runs of this same 12-boot design were superseded and are **deleted, not archived**;
+nothing in this file is quoted from either. The first ran the code before the review's first round
+(`ec259ffb`); the second ran `fe5f943a`, which the review's second round then changed (the fill's
+room is now counted per class, and the half-class bound is taken from the slots a class covers
+rather than free-plus-held). The suite above ran the branch's tip, `d91bc3a8`. For this model and
+config the second round cannot change a number -- the routed experts' class covers more than 3600
+slots, so its floor is 128 either way, and the fleet-loan path that the change to `Engine::xflex_tick` serves
+is off (`xflex_cap_` 0) -- and the third suite's bands sit inside the second's, which is what the
+reproduction should look like.
 
-The floor was chosen on the sweep image, whose only difference from `fe5f943a` is that
+The floor was chosen on the sweep image, whose only difference from the branch is that
 `engine_load` reads the value from the environment. It is kept for the record and is not for merge.
 
 REPLAY
@@ -224,5 +251,5 @@ REPLAY
 
   Built here from `git archive <rev> | podman build --build-arg GPU_TARGETS=gfx1030
   --build-arg REVISION=<rev> --build-arg TEST_EXCLUDE=tokenizer_perf_test`: gfx1030-f16 from
-  fe5f943a, gfx1030-f16sw from 0cab3ea1. The test exclusion is F15's: that suite's CPU budget is
+  d91bc3a8, gfx1030-f16sw from 0cab3ea1. The test exclusion is F15's: that suite's CPU budget is
   missed under a parallel build on this host.

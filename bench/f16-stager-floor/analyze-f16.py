@@ -138,7 +138,8 @@ def main():
         # boot fill excluded, and quoting it as a process total understates the seed arm's cost.
         a["process_total"] = {k: stat([r["doc"]["stats_at_end"][k] for r in rs])
                               for k in ("h2d_mib", "d2h_mib", "staged_mib", "stream_mib",
-                                        "promotions", "demotions", "routed", "routed_res")}
+                                        "promotions", "demotions", "starved_slab", "routed",
+                                        "routed_res")}
         out["arms"][arm] = a
 
     # Per-block arm contrast on the boot cell: the same image at the same position of two blocks.
