@@ -1,0 +1,211 @@
+F17 floor yields: does the boot fill's floor give the prefill back its 32 starvations?
+================================================================================
+
+VERDICT
+-------
+No. The lever is built and measured and it does not move the number: with the floor yielding the
+moment the activation arena takes its loan back, the mid-run 1320-token prefill starves 60
+[55-60] against F16's 56 [54-57] and F15's 28 [20-33] -- not one starvation fewer, four more on the
+median -- while the first request of the process keeps F16's 0 in all four boots (against F15's 64
+[64-64]), the boot fill stays at 558.4 MiB [555.3-559.9] inside F16's band (557.6 [556.9-565.9]),
+and the whole process reads 60 [55-60] against F16's 56 [54-57] and F15's 92 [84-97]. Two of the
+brief's four criteria hold, two do not, and this directory records the negative: the change is on
+branch `f17-lever` (2bdd4f04, the image's revision) and is not delivered.
+
+The arithmetic says in advance that it cannot be otherwise, and the tables below are its
+confirmation rather than a surprise.
+
+WHY THE FLOOR CANNOT YIELD ANYTHING WORTH HAVING
+------------------------------------------------
+`MoverConfig::fill_floor` stops the fill at `max(n_work + turn_now, fill_floor)` free slots of a
+class. On this model the routed experts' class has `n_work` 32 and the engine sets the floor to
+`2 * RAD_PLACE_MOVES_PER_STEP` = 128, so the floor is the binding term exactly while `turn_now <
+96`. `turn_now` is `max(turnover_floor, 3 * demand_mean)` (`turnover_floor` 32, the mean over the
+swaps the engine lately proposed): before the first dispatch it is 32 and the floor binds, and
+after one request's steps the mean is a full move budget a step, 64, which puts `turn_now` at its
+cap of 160 -- a reserve of 192 slots, above the 128 the floor asks for, and `max()` never picks the
+floor again. The recall of the arena's loan happens at the mid-run 1320-token prefill, after the
+boot. The floor it spends there was already not binding.
+
+The mid-run idle fill measures that from outside, and the three arms agree to within 4 MiB: 497.8
+[491.8-505.4] MiB of fill after the prefill in F15's arm, 497.1 [496.3-502.4] in F16's, 500.9
+[491.8-502.4] with the floor spent. A floor still holding 128 slots would leave 194 MiB more of the
+loan empty (128 x 1.52 MiB), and the F16 boots' own `/stats` show it does not: the floor's effect is
+the boot window's 100 MiB of fill, 657.5 -> 557.6, and nothing after it.
+
+And the starvations the phase was asked to remove are not free slots that a floor could have kept.
+A 1320-token step takes the arena to its full plan, so `arena_step` recalls the loan to 15.16 MiB --
+about ten slots of the routed experts' class at 1.52 MiB -- before that step's swaps are proposed.
+The fill packs a loan from its shallow end and a recall takes the deep end first, so the free slots
+of the loan go with the recall and the step begins with none. A traced pair of boots of F16's tree
+(`RADIANCE_F16_TRACE`, one boot with the floor at 0 and one at 128, archived here as `trace-f0-*`
+and `trace-f128-*`; **not** this phase's images, and its floor is the additive variant F16 swept
+with, not the `max()` the phase ships) reads the class at the step that starves:
+
+  boot           floor  free  work  turn  nturn  starved at that dispatch
+  trace-f0           0      0    32    160    160                         64 (boot), 17 (prefill)
+  trace-f128       128      0    32     32    160                          0 (boot), 39 (prefill)
+
+Free slots are 0 in both, so the difference between 17 and 39 starvations is not room: it is the
+number of promotions the step *proposes*, and every one of them finds nothing. What the floor
+changed is the resident set the boot left and the heats that follow from it, not a room it could
+hand back at the recall. A starved promotion costs no copy (the expert is staged either way, and
+`one1.A`'s staged MiB is 4443 in F16's arm against 4471 here and 4521 in F15's); it is counted, not
+paid in bytes.
+
+The proposals are a prefill-policy number -- the heat engine's move budget a step, proposed against
+a slab the recall has just emptied. Bounding that by the slab's free slots, or draining before
+proposing, would change the prefill's swap policy, which §2 of this phase's brief excludes. It is
+recorded as the next lever and not taken.
+
+WHAT WAS RUN (images, script, config)
+-------------------------------------
+  base   localhost/radiance:gfx1030-f11-p2   image cb729a79aa46, label revision `f11-p2v2`
+         (F11's shipped build: nothing fills inside the boot window)
+  seed   localhost/radiance:gfx1030-f15      image 08454cfa99d4, label revision `efccbe71`
+         (F15: the seeded boot fill, no free-slot floor)
+  floor  localhost/radiance:gfx1030-f16      image 52e5908461ae, label revision `d91bc3a8`
+         (F16: the same fill, stopping at its floor)
+  yield  localhost/radiance:gfx1030-f17      image 9f5243937e33, label revision `2bdd4f04`
+         (this phase: that floor, spent once the arena recalls; branch `f17-lever`, not for merge)
+
+  script   bench-f17.py    F16's script unchanged in its cells: one `boot` cell per process (the
+                           first request after 3 s of idle, no warmup before it) and two `one1`
+                           cells (a 1320-token prefill at `max_tokens: 1`, 3 s of idle, then the
+                           short request), plus per-request and per-idle `/stats` deltas
+  driver   drive-f17.sh    blocks of `base seed floor yield yield floor seed base`, 2 blocks, one
+                           container at a time, 30 s cooldown: 16 boots, 4 per image, each arm at
+                           two mirrored positions of its block
+  run      run-f17.sh      one boot: watchdog armed before the first request, desktop VRAM read
+                           before the arm, `/health` gate, bench-f17.py, stop, dmesg tail
+  config   config.yaml     F11's config, byte for byte (`diff` empty against
+                           `bench/f11-arena-idle/config.yaml`): `expert_tiered`, host pool 20480 MiB,
+                           `expert-profile: /bench/qwen4-df2.eprof`, `expert-pin-top 0.35`
+  fit      analyze-f17.py  the tables below from the run JSONs; `--per-boot` for the rows, `--json`
+                           for the medians
+
+THE LEVER FIRED IN EVERY BOOT IT WAS MEASURED IN
+------------------------------------------------
+`Mover::reclaim` logs its line once a boot: `the boot fill's floor yields: the activation arena took
+694.16 MiB of its loan back`. It is in all four yield boots' server logs (`yield-b1a`, `-b1b`,
+`-b2a`, `-b2b`; `analyze-f17.py --per-boot`'s last column) and in none of the other twelve. The
+lever is not inert for want of a recall: the recall happens in every boot, at the prefill, when it
+happens in F16's boots too.
+
+THE BOOT CELL, 4 BOOTS AN ARM (`<run>-results.json`)
+---------------------------------------------------
+  run      fill MiB  prom   B.starv B.h2d B.prom  hit %   A.starv A.h2d A.staged  A.ttft  run.starv yield
+  base-b1a       0.0     0         0   847    554  95.88         0  4658     4561     388        14    no
+  base-b1b       0.0     0         0   870    573  95.75         0  4692     4596     384        18    no
+  base-b2a       0.0     0         0   870    573  95.77         0  4683     4586     381        17    no
+  base-b2b       0.0     0         0   872    574  95.71         0  4727     4630     384        23    no
+  seed-b1a     652.2   431        64   393    258  96.47        33  4446     4399     384        97    no
+  seed-b1b     652.2   431        64   395    259  96.47        31  4473     4423     411        95    no
+  seed-b2a     662.8   438        64   403    266  96.29        25  4677     4618     395        89    no
+  seed-b2b     665.8   440        64   399    260  96.17        20  4760     4694     395        84    no
+  floor-b1a    556.9   368         0   422    277  96.45        56  4444     4432     426        56    no
+  floor-b1b    556.9   368         0   422    277  96.45        56  4447     4435     387        56    no
+  floor-b2a    565.9   374         0   439    289  96.31        54  4617     4602     619        54    no
+  floor-b2b    558.4   369         0   425    279  96.43        57  4462     4452     382        57    no
+  yield-b1a    558.4   369         0   421    276  96.41        60  4482     4476     382        60   yes
+  yield-b1b    555.3   367         0   415    272  96.50        55  4425     4411    1004        55   yes
+  yield-b2a    558.4   369         0   421    276  96.41        60  4471     4465     383        60   yes
+  yield-b2b    559.9   370         0   430    282  96.36        60  4497     4491     383        60   yes
+
+  fill      `stats_at_ready.h2d_mib`, `dispatches` 0 in all 16; prom likewise at ready.
+  B.*       the first request of the process, a 56-token prompt with `max_tokens: 64`: its own
+            `/stats` deltas, `hit % = routed_res / routed`.
+  A.*       the 1320-token prefill (`max_tokens: 1`), its own `/stats` deltas; `A.staged` its
+            staged MiB. The prefill's dispatch count is one step in every arm.
+  A.ttft    two boots carry the stall family F15 and F16 recorded (yield-b1b 1004.0 ms,
+            floor-b2a 619.2 ms, seed-b1b 411.2 ms, base-b1a 2728.2 ms in F16's suite). The
+            starvation counts are counters and unaffected by it; no TTFT is claimed.
+  run.starv `stats_at_end.starved_slab`, the whole process.
+  yield     whether the boot's server log carries `Mover::reclaim`'s one line for the lever.
+
+Medians of four boots, `[min-max]`:
+
+  arm    fill MiB            fill promos  B.starved    B.h2d MiB       B.prom    hit %    A.starved
+  base   0                   0            0 [0-0]      870 [847-872]   573       95.76    0 [0-0]
+  seed   657.5 [652.2-665.8] 434.5        64 [64-64]   397 [393-403]   259.5     96.38    28 [20-33]
+  floor  557.6 [556.9-565.9] 368.5        0 [0-0]      424 [422-439]   278       96.44    56 [54-57]
+  yield  558.4 [555.3-559.9] 369          0 [0-0]      421 [415-430]   276       96.41    60 [55-60]
+
+  arm    process starved     process H2D MiB        process promos   A.h2d MiB        A.staged MiB
+  base   17.5 [14-23]        11887 [11871-11936]    1780.5           4688 [4658-4727] 4591 [4561-4630]
+  seed   92 [84-97]          11675 [11402-12108]    1722.5           4575 [4446-4760] 4521 [4399-4694]
+  floor  56 [54-57]          11474 [11467-11863]    1692.5           4455 [4444-4617] 4443 [4432-4602]
+  yield  60 [55-60]          11557 [11352-11621]    1699.5           4477 [4425-4497] 4471 [4411-4491]
+
+  A median of four boots whose two middle boots are one apart falls on a half, and is shown as one
+  (`434.5`, `368.5`, `1780.5`, ...) rather than rounded: `analyze-f17.py` prints the same counts as
+  Python's `round` does, which at a half rounds to even.
+
+  The first request: 0 in `yield` and `floor`, 64 in every `seed` boot, 0 in `base`. The bands do
+  not touch.
+  The prefill: `yield` 55-60 and `floor` 54-57 overlap at 55-57; `yield`'s median is 4 above
+  `floor`'s and 4 of its 4 boots read 55 or more, so the change does not buy a starvation. `seed`
+  at 20-33 is the arm the phase was asked to bring the prefill back to, and the floor is what took
+  it away -- twice over: F16's change to the boot fill, not the floor's holding of mid-run room.
+  The whole process is the prefill count in both of these arms (`floor` 56 = its prefill's 56,
+  `yield` 60 = its prefill's 60): neither starves anywhere else, the boot included.
+
+THE MID-RUN IDLE FILL, WHERE THE FLOOR WOULD SHOW IF IT STILL BIT
+----------------------------------------------------------------
+  arm    one1.idle fill MiB        one1 flex before the prefill (used/cap)  idle promotions
+  base   691.5 [690.0-693.0]       707.8 / 707.8                          521
+  seed   497.8 [491.8-505.4]       470.6 / 707.0                          364
+  floor  497.1 [496.3-502.4]       521.4 / 704.0                          336
+  yield  500.9 [491.8-502.4]       517.6 / 704.8                          335
+
+  An idle fill happens after the prefill, when the arena has lent the loan back. `floor`'s and
+  `seed`'s are the same to 0.7 MiB: the floor is not holding 128 slots then, which is the whole
+  reason the yield has nothing to hand back. The flex figure before the prefill separates the arms
+  for a different reason -- F15's arm carries a `turn_boost` from its first request's 64 starvations
+  -- and is the number F16's record already quotes.
+
+HEALTH
+------
+- One warning per server log, the `mlock2` line for the 21.78 GiB pinned range, in all 19 logs this
+  directory holds (16 bench boots, this phase's smoke boot and the two traced diagnostic boots). No
+  `E ` lines in any of the 16 bench boots.
+- No GPU fault signature in any dmesg tail: `grep -ilE "ring .*timeout|GPU reset|VM_L2|kfd.*
+  (fault|reset)|amdgpu.*(timeout|fault)"` over the 16 `*-dmesg-tail.log` files matches nothing,
+  which is not a proof that nothing faulted. `WATCHDOG_ABORT` never appeared; the watchdog was armed
+  before the first request in every boot.
+- Peak junction 60-94 °C over the 16 boots (`<run>-peak-temp.txt`; the lowest are the arms that
+  finished before the card warmed, the 94 °C is seed-b1a). One-minute host load and VRAM before each
+  arm are in `<run>-host.txt` and the driver's start records; the driver's VRAM reading is
+  device-wide, so it is what the desktop held, not what the container did.
+
+EXCLUSIONS
+----------
+- `smoke-yield` (one boot of the yield image, before the suite) is not one of the arms and no table
+  quotes it. It read fill 562.9 MiB, first request 0 starvations, prefill 55, and carried the
+  lever's line; its job was to show the image ran and the lever fired before 16 boots were spent.
+- `trace-f0` and `trace-f128` are two boots of `localhost/radiance:gfx1030-f16dbg`, a diagnostic
+  build of F16's sweep tree (`0cab3ea1` plus `RADIANCE_F16_TRACE` lines): its floor is read from the
+  environment and is additive on top of the reserve, not the `max()` this phase and F16 ship. Their
+  cells (prefill 17-18 starvations at floor 0, 39-40 at floor 128) are the same shape as the arms
+  here, and their value is the per-dispatch `free` figure `/stats` does not expose; they are quoted
+  for that only.
+- The yield image is built from `2bdd4f04`, the head of branch `f17-lever`. The delivered branch,
+  `f17-floor-yields`, is F16's tip plus this directory and the two doc records: the lever is not on
+  it.
+
+REPLAY
+------
+  podman run -d --name radiance-f17 ... \
+    --security-opt seccomp="$PWD/bench/seccomp-radiance.json" \
+    -v "$PWD/bench":/bench:ro -v /home/vicio/models/radiance/qwen4-35b-a3b-iq4r-v4-df2:/models:ro \
+    localhost/radiance:gfx1030-f17 --config /bench/f17-floor-yields/config.yaml
+  ./drive-f17.sh localhost/radiance:gfx1030-f11-p2 localhost/radiance:gfx1030-f15 \
+                 localhost/radiance:gfx1030-f16 localhost/radiance:gfx1030-f17 2 30
+  python3 analyze-f17.py            # the medians
+  python3 analyze-f17.py --per-boot # the 16 rows above
+
+  The yield image was built here from `git archive 2bdd4f04 | podman build --build-arg
+  GPU_TARGETS=gfx1030 --build-arg REVISION=2bdd4f04 --build-arg
+  TEST_EXCLUDE=tokenizer_perf_test` (the exclusion is F15's and F16's: that suite's CPU budget is
+  missed under a parallel build on this host). Base, seed and floor are the images F16 built and
+  named.

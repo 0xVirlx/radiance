@@ -291,6 +291,41 @@ floor arm's lent range is fuller, 521.38 [515.31-528.95] against 477.43 [445.59-
 which leaves 181.88 against 230.38 MiB of the class's capacity free (medians per boot) -- consistent
 with the recall costing more when there is more lent, and not proof of which units pay.
 
+**F17 tried the other way of giving that back and it is closed** (`bench/f17-floor-yields/`). The
+room left at the boot is in the same loan the arena takes back, so the phase built the obvious
+lever: `MoverConfig::fill_floor_yields` drops the floor the moment the activation arena recalls its
+loan, on the argument that the boot's burst has been spent by then and the room cannot be held in a
+loan that no longer covers it. Four images in blocks of `base seed floor yield yield floor seed
+base`, four boots an arm: the first request keeps its 0, the fill stays at 558.4 MiB
+[555.3-559.9] inside F16's band, and the prefill *does not move* -- 60 [55-60] starved against
+F16's 56 [54-57] and F15's 28 [20-33], with the whole process at 60 [55-60] against 56 [54-57]. The
+change is on branch `f17-lever` and is not delivered.
+
+**Why it cannot move it is in the expression, not in the noise.** The floor stops the fill at
+`max(n_work + turn_now, fill_floor)`, `n_work` is 32 and the floor is 128, so the floor is the
+binding term only while `turn_now < 96`. `turn_now` follows `3 * demand_mean`, and one request's
+steps propose a full move budget a step, so it sits at its 160-slot cap afterwards: the reserve is
+then 192 slots and `max()` never picks the floor again. The floor is a *boot window* reserve, and
+the recall it was told to yield to happens at the mid-run prefill, when it was not binding: the
+three arms' idle fills after that prefill agree to 4 MiB (497.8 F15, 497.1 F16, 500.9 with the floor
+spent), where a floor still holding 128 slots would leave 194 MiB more of the loan empty.
+
+**And the prefill's starvations are proposals, not room.** A 1320-token step takes the arena to its
+full plan, so `arena_step` recalls the loan to 15.16 MiB before that step's swaps are proposed; the
+fill packs a loan from its shallow end and a recall takes the deep end first, so the step starts
+with no free slot at all. A traced pair of boots of F16's tree (floor from the environment, additive
+variant, not this phase's image) reads the routed experts' class at exactly that dispatch: `free`
+0, `work` 32, and 17 starvations at a floor of 0 against 39 at 128 -- same zero, different number of
+proposals. What the floor changed there is the resident set the boot left and the heats that follow
+it, not a room it could hand back when the arena recalls. A starved promotion costs no copy (the
+expert is staged either way, and the prefill's staged MiB is 4443 in F16's arm against 4471 here and
+4521 in F15's), so the counter is the whole of the difference.
+
+**The lever that is left is the prefill's own swap budget**, since the proposal count is what the
+counter measures: bound a step's proposals by the slab's free slots, or drain before proposing, so a
+step that recalls proposes nothing it cannot place. Both change the prefill's swap policy, which F17
+was told not to touch; the phase stops here and the decision is open.
+
 
 ## The pinned host pool, RLIMIT_MEMLOCK, and the one stall nobody measured
 
