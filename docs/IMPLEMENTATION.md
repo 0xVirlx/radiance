@@ -301,26 +301,45 @@ base`, four boots an arm: the first request keeps its 0, the fill stays at 558.4
 F16's 56 [54-57] and F15's 28 [20-33], with the whole process at 60 [55-60] against 56 [54-57]. The
 change is on branch `f17-lever` and is not delivered.
 
-**Why it cannot move it is in the expression, not in the noise.** The floor stops the fill at
-`max(n_work + turn_now, fill_floor)`, `n_work` is 32 and the floor is 128, so the floor is the
-binding term only while `turn_now < 96`. `turn_now` follows `3 * demand_mean` up to the class's
-`n_turn` (all of them while a starved promotion is recent), and one request's steps propose a full
-move budget a step, so it sits at its 160-slot cap afterwards: the reserve is then 192 slots and
-`max()` never picks the floor again. The floor is a *boot window* reserve, and
-the recall it was told to yield to happens at the mid-run prefill, when it was not binding: the
-three arms' idle fills after that prefill agree to 4 MiB (497.8 F15, 497.1 F16, 500.9 with the floor
-spent), where a floor still holding 128 slots would leave 194 MiB more of the loan empty.
+**The floor's room lives in the loan, and the arena takes the loan back at that very step.** A
+step is entitled to the arena above its own level's end plus a 1 MiB guard
+(`engine_bringup.cpp:3818`), and a 1320-token step needs nearly the whole arena, so `arena_step`
+recalls almost the whole loan before that step's swaps are proposed (`engine.cpp:3550`): the flex
+reads 707.8 MiB before the prefill and 15.16 after it, and the lever's own line records the
+689.61-691.13 MiB it gave back. The fill takes the loan's shallow end (the lowest free slot above
+the class's fixed ones, `SlotPool::take_at_least`), so what the floor leaves free is the loan's deep
+end, and a shrink cuts exactly that (`set_loan` keeps the prefix and lets the rest go as it is
+released). The floor was asked to hand room back at the one instant its room had already been
+taken, which is why the four boots read 55-60 and not the 24 the phase was aiming at.
 
-**And the prefill's starvations are proposals, not room.** A 1320-token step takes the arena to its
-full plan, so `arena_step` recalls the loan to 15.16 MiB before that step's swaps are proposed; the
-fill packs a loan from its shallow end and a recall takes the deep end first, so the step starts
-with no free slot at all. A traced pair of boots of F16's tree (floor from the environment, additive
-variant, not this phase's image) reads the routed experts' class at exactly that dispatch: `free`
-0, `work` 32, and 17 starvations at a floor of 0 against 39 at 128 -- same zero, different number of
-proposals. What the floor changed there is the resident set the boot left and the heats that follow
-it, not a room it could hand back when the arena recalls. A starved promotion costs no copy (the
-expert is staged either way, and the prefill's staged MiB is 4443 in F16's arm against 4471 here and
-4521 in F15's), so the counter is the whole of the difference.
+**And what starves there is a demand, not a room.** `fill` is the only path the floor bounds
+(`balance` fills `min(n_free - n_work - turn_now, n_free - floor)`); a promotion the step's own
+demand asks for is placed by `slot.take()` and consults neither the floor nor the turnover reserve.
+`take()` returning -1 *is* the starve path, so every starved promotion found no free slot, and the
+traced pair -- two boots of F16's tree with the floor read from the environment, its additive
+variant, not this phase's image -- prints `free=0` on all of them: 17 starvations at a floor of 0
+against 39 at 128. A step proposes at most `RAD_PLACE_MOVES_PER_STEP` = 64 promotions a class but
+only as many as its routing asks for, so the 17 and the 39 are demands, and the floor moves that
+number through the resident set the boot left rather than through room it holds. F15's boot shows
+the same where the budget is spent: its fill leaves 64 free slots, the first decode step promotes 64
+and spends them, the second proposes 64 that all starve, and that is F15's 64.
+
+**The floor's window ends with the turnover reserve, not with the boot**, and the reserve's mean is
+not quick enough to be the reason: `turn_now` is `max(turnover_floor 32, round(3 * demand_mean))` up
+to `n_turn` 160, or 160 while a starved promotion is recent, and `demand_mean` is an EWMA with a
+64-step time constant, so one request's 40 steps at the full move budget only take it to ~30
+(`turn_now` ~90, the floor still binding by six slots). What ends the window is the 512-step boost a
+starvation sets, and that is why the fill after the prefill is the same in the three arms (497.8 MiB
+of H2D in F15's arm, 497.1 in F16's, 500.9 with the floor spent): `n_work + turn_now` is then 192
+slots, above the 128 the floor asks for, and the floor is not added to the reserve. At the prefill's
+own step the traced floor arm reads `turn=32`, still binding, and starves 39 all the same -- the
+recall, not the floor's arithmetic, is what emptied the class.
+
+It is also not purely local, which the measurement did not exercise: `fill_room_bytes` (the room
+the fill would still take, floor included) is what `engine.cpp:808` reads to decide whether the
+fleet may grow, so a floor that yields invites the fleet into VRAM the boot window was holding. No
+boot here lent on that path (`kLendFleet` never triggers the yield, which is the arena's alone), so
+it is a caveat on the lever, not a measured cost.
 
 **The lever that is left is the prefill's own swap budget**, since the proposal count is what the
 counter measures: bound a step's proposals by the slab's free slots, or drain before proposing, so a

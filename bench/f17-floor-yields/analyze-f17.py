@@ -66,11 +66,15 @@ def server_log(run):
 
 def load():
     runs = []
-    paths = sorted(glob.glob(os.path.join(HERE, "*-results.json"))) + \
-        sorted(glob.glob(os.path.join(HERE, "*-results.json.gz")))
-    for p in paths:
-        name = os.path.basename(p)[: -len("-results.json.gz" if p.endswith(".gz")
-                                         else "-results.json")]
+    # One run per name: the plain JSON while the phase runs, the gzipped one it closes with. Both
+    # can sit here after a replay that gunzipped a run to read it, and counting it twice would
+    # double it in every median.
+    by_name = {}
+    for p in sorted(glob.glob(os.path.join(HERE, "*-results.json"))):
+        by_name.setdefault(os.path.basename(p)[: -len("-results.json")], p)
+    for p in sorted(glob.glob(os.path.join(HERE, "*-results.json.gz"))):
+        by_name.setdefault(os.path.basename(p)[: -len("-results.json.gz")], p)
+    for name, p in sorted(by_name.items()):
         if name.startswith("smoke-") or not name.startswith(("base-", "seed-", "floor-", "yield-")):
             continue    # the floor sweep's boots are read by sweep-floor.sh, not by this table
         arm, block = name.split("-b")

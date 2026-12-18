@@ -15,49 +15,48 @@ branch `f17-lever` (2bdd4f04, the image's revision) and is not delivered.
 The arithmetic says in advance that it cannot be otherwise, and the tables below are its
 confirmation rather than a surprise.
 
-WHY THE FLOOR CANNOT YIELD ANYTHING WORTH HAVING
-------------------------------------------------
-`MoverConfig::fill_floor` stops the fill at `max(n_work + turn_now, fill_floor)` free slots of a
-class. On this model the routed experts' class has `n_work` 32 and the engine sets the floor to
-`2 * RAD_PLACE_MOVES_PER_STEP` = 128, so the floor is the binding term exactly while `turn_now <
-96`. `turn_now` is `max(turnover_floor, 3 * demand_mean)` capped at `n_turn` -- or all of them
-while a starved promotion is recent (`turn_boost_`) -- with `turnover_floor` 32 and `demand_mean`
-the mean over the swaps the engine lately proposed: before the first dispatch the mean is 0 and
-`turn_now` is 32, so the floor binds; after one request's steps the mean is a full move budget a
-step, 64, three of which is 192 and capped to the class's 160 -- a reserve of 192 slots, above the
-128 the floor asks for, and `max()` never picks the floor again. The recall of the arena's loan happens at the mid-run 1320-token prefill, after the
-boot. The floor it spends there was already not binding.
+WHY THE LEVER CANNOT GIVE THE STEP ITS ROOM BACK
+-----------------------------------------------
+The floor's free slots are slots of the arena's loan: the fill takes them from the loan's shallow
+end (the lowest free slot above the class's fixed ones, `SlotPool::take_at_least`), so what the
+floor leaves free is the loan's deep end, and a shrink cuts exactly that (`SlotPool::set_loan`
+keeps the prefix and lets the rest go as it is released). The arena recalls at the very step this
+phase measured: a step is entitled to the arena above its own level's end plus a 1 MiB guard
+(`engine_bringup.cpp:3818`), and a 1320-token step needs nearly the whole arena, so `arena_step`'s
+`reclaim(kLendArena, allow)` (`engine.cpp:3550`) runs before that step's swaps are proposed and the
+flex falls from 707.8 MiB before the prefill to 15.16 MiB after it. The lever's own line records
+what it took, once per boot: 689.61, 686.58, 689.61 and 691.13 MiB. The room the floor was holding
+was inside that loan. The floor is asked to hand room back at the one instant its room has already
+been taken, so yielding it cannot return a slot.
 
-The mid-run idle fill measures that from outside, and the three arms agree to within 4 MiB: 497.8
-[491.8-505.4] MiB of fill after the prefill in F15's arm, 497.1 [496.3-502.4] in F16's, 500.9
-[491.8-502.4] with the floor spent. A floor still holding 128 slots would leave 194 MiB more of the
-loan empty (128 x 1.52 MiB), and the F16 boots' own `/stats` show it does not: the floor's effect is
-the boot window's 100 MiB of fill, 657.5 -> 557.6, and nothing after it.
+The traces say it from the other side, and what they count is not a room. `fill` is the only path
+the floor bounds: `balance` fills `min(n_free - n_work - turn_now, n_free - floor)` slots
+(`mover.cpp:2199`), while a promotion the step's own demand asks for is placed by `slot.take()`
+(`mover.cpp:1595`) and consults neither the floor nor the turnover reserve. `take()` returning -1
+*is* the starve path, so at every starved promotion the class had no free slot, and the trace
+prints `free=0` on all of them: 17 at a floor of 0 against 39 at 128 in the two traced boots. A
+step proposes at most `RAD_PLACE_MOVES_PER_STEP` = 64 promotions a class, but only as many as its
+routing asks for -- the 17 and the 39 are demands, not budgets, which is why the floor moves that
+number through the resident set the boot left rather than through the room it holds. F15's boot
+shows the same at the budget: its fill leaves 64 free slots, the first decode step promotes 64 and
+spends them, and the second proposes 64 that all starve, which is F15's 64.
 
-And the starvations the phase was asked to remove are not free slots that a floor could have kept.
-A 1320-token step takes the arena to its full plan, so `arena_step` recalls the loan to 15.16 MiB --
-about ten slots of the routed experts' class at 1.52 MiB -- before that step's swaps are proposed.
-The fill packs a loan from its shallow end and a recall takes the deep end first, so the free slots
-of the loan go with the recall and the step begins with none. A traced pair of boots of F16's tree
-(`RADIANCE_F16_TRACE`, one boot with the floor at 0 and one at 128, archived here as `trace-f0-*`
-and `trace-f128-*`; **not** this phase's images, and its floor is the additive variant F16 swept
-with, not the `max()` the phase ships) reads the class at the step that starves:
+The floor's window ends with the turnover reserve, not with the boot: `turn_now` is
+`max(turnover_floor 32, round(3 * demand_mean))` up to `n_turn` 160, or 160 while a starved
+promotion is recent (`turn_boost_` = 512 steps, `mover.cpp:1597`), and `demand_mean` is an EWMA
+with a 64-step time constant (`kTurnMean`), so one request's 40 steps at the full 64-move budget
+only take it to ~30 (`turn_now` ~90), which would still leave the floor the binding term by six.
+What ends the window is the boost a starvation sets, and that is why the fill after the prefill is
+the same in the three arms (497.8 MiB of H2D in F15's arm, 497.1 in F16's, 500.9 with the floor
+spent): `n_work + turn_now` is then 192 slots, above the 128 the floor asks for, and the floor is
+not added to the reserve. At the prefill's own step the traced floor arm reads `turn=32`, the floor
+still binding, and starves 39 all the same: the recall, not the floor's arithmetic, is what emptied
+the class.
 
-  boot           floor  free  work  turn  nturn  starved at that dispatch
-  trace-f0           0      0    32    160    160                         64 (boot), 17 (prefill)
-  trace-f128       128      0    32     32    160                          0 (boot), 39 (prefill)
-
-Free slots are 0 in both, so the difference between 17 and 39 starvations is not room: it is the
-number of promotions the step *proposes*, and every one of them finds nothing. What the floor
-changed is the resident set the boot left and the heats that follow from it, not a room it could
-hand back at the recall. A starved promotion costs no copy (the expert is staged either way, and
-`one1.A`'s staged MiB is 4443 in F16's arm against 4471 here and 4521 in F15's); it is counted, not
-paid in bytes.
-
-The proposals are a prefill-policy number -- the heat engine's move budget a step, proposed against
-a slab the recall has just emptied. Bounding that by the slab's free slots, or draining before
-proposing, would change the prefill's swap policy, which §2 of this phase's brief excludes. It is
-recorded as the next lever and not taken.
+The lever that is left is the prefill's own swap policy, since the count is a demand against a slab
+the recall has just emptied: bound a step's proposals by the slab's free slots, or drain before
+proposing, so a step that recalls proposes nothing it cannot place. Both change the prefill's swap
+policy, which §2 of this phase's brief excludes. It is recorded as the next lever and not taken.
 
 WHAT WAS RUN (images, script, config)
 -------------------------------------
@@ -88,41 +87,43 @@ WHAT WAS RUN (images, script, config)
 THE LEVER FIRED IN EVERY BOOT IT WAS MEASURED IN
 ------------------------------------------------
 `Mover::reclaim` logs its line once a boot: `the boot fill's floor yields: the activation arena took
-694.16 MiB of its loan back`. It is in all four yield boots' server logs (`yield-b1a`, `-b1b`,
-`-b2a`, `-b2b`; `analyze-f17.py --per-boot`'s last column) and in none of the other twelve. The
-lever is not inert for want of a recall: the recall happens in every boot, at the prefill, when it
-happens in F16's boots too.
+N MiB of its loan back`, with N 689.61, 686.58, 689.61 and 691.13 over `yield-b1a`, `-b1b`, `-b2a`,
+`-b2b` (`analyze-f17.py --per-boot`'s last column). It is in all four yield boots' server logs and in
+none of the other twelve. The lever is not inert for want of a recall: the recall happens in every
+boot, at the prefill, when it happens in F16's boots too. The phase's smoke boot, a different
+process, logged 694.16 MiB.
 
 THE BOOT CELL, 4 BOOTS AN ARM (`<run>-results.json`)
 ---------------------------------------------------
-  run      fill MiB  prom   B.starv B.h2d B.prom  hit %   A.starv A.h2d A.staged  A.ttft  run.starv yield
-  base-b1a       0.0     0         0   847    554  95.88         0  4658     4561     388        14    no
-  base-b1b       0.0     0         0   870    573  95.75         0  4692     4596     384        18    no
-  base-b2a       0.0     0         0   870    573  95.77         0  4683     4586     381        17    no
-  base-b2b       0.0     0         0   872    574  95.71         0  4727     4630     384        23    no
-  seed-b1a     652.2   431        64   393    258  96.47        33  4446     4399     384        97    no
-  seed-b1b     652.2   431        64   395    259  96.47        31  4473     4423     411        95    no
-  seed-b2a     662.8   438        64   403    266  96.29        25  4677     4618     395        89    no
-  seed-b2b     665.8   440        64   399    260  96.17        20  4760     4694     395        84    no
-  floor-b1a    556.9   368         0   422    277  96.45        56  4444     4432     426        56    no
-  floor-b1b    556.9   368         0   422    277  96.45        56  4447     4435     387        56    no
-  floor-b2a    565.9   374         0   439    289  96.31        54  4617     4602     619        54    no
-  floor-b2b    558.4   369         0   425    279  96.43        57  4462     4452     382        57    no
-  yield-b1a    558.4   369         0   421    276  96.41        60  4482     4476     382        60   yes
-  yield-b1b    555.3   367         0   415    272  96.50        55  4425     4411    1004        55   yes
-  yield-b2a    558.4   369         0   421    276  96.41        60  4471     4465     383        60   yes
-  yield-b2b    559.9   370         0   430    282  96.36        60  4497     4491     383        60   yes
+  run       fill MiB  prom  B.starv B.h2d B.prom  hit %   A.starv A.h2d A.staged  A.ttft  run.starv yld
+  base-b1a       0.0     0       0   847    554  95.88        0  4658     4561     388        14   no
+  base-b1b       0.0     0       0   870    573  95.75        0  4692     4596     384        18   no
+  base-b2a       0.0     0       0   870    573  95.77        0  4683     4586     381        17   no
+  base-b2b       0.0     0       0   872    574  95.71        0  4727     4630     384        23   no
+  seed-b1a     652.2   431      64   393    258  96.47       33  4446     4399     384        97   no
+  seed-b1b     652.2   431      64   395    259  96.47       31  4473     4423     411        95   no
+  seed-b2a     662.8   438      64   403    266  96.29       25  4677     4618     395        89   no
+  seed-b2b     665.8   440      64   399    260  96.17       20  4760     4694     395        84   no
+  floor-b1a    556.9   368       0   422    277  96.45       56  4444     4432     426        56   no
+  floor-b1b    556.9   368       0   422    277  96.45       56  4447     4435     387        56   no
+  floor-b2a    565.9   374       0   439    289  96.31       54  4617     4602     619        54   no
+  floor-b2b    558.4   369       0   425    279  96.43       57  4462     4452     382        57   no
+  yield-b1a    558.4   369       0   421    276  96.41       60  4482     4476     382        60  yes
+  yield-b1b    555.3   367       0   415    272  96.50       55  4425     4411    1004        55  yes
+  yield-b2a    558.4   369       0   421    276  96.41       60  4471     4465     383        60  yes
+  yield-b2b    559.9   370       0   430    282  96.36       60  4497     4491     383        60  yes
 
   fill      `stats_at_ready.h2d_mib`, `dispatches` 0 in all 16; prom likewise at ready.
   B.*       the first request of the process, a 56-token prompt with `max_tokens: 64`: its own
             `/stats` deltas, `hit % = routed_res / routed`.
   A.*       the 1320-token prefill (`max_tokens: 1`), its own `/stats` deltas; `A.staged` its
             staged MiB. The prefill's dispatch count is one step in every arm.
-  A.ttft    two boots carry the stall family F15 and F16 recorded (yield-b1b 1004.0 ms,
-            floor-b2a 619.2 ms, seed-b1b 411.2 ms, base-b1a 2728.2 ms in F16's suite). The
-            starvation counts are counters and unaffected by it; no TTFT is claimed.
+  A.ttft    three boots carry the stall family F15 and F16 recorded (yield-b1b 1004.0 ms,
+            floor-b2a 619.2 ms, seed-b1b 411.2 ms; F16's own suite has 2728.2 ms in its base
+            boot cell, the first request, not a prefill). The counts above are counters and
+            unaffected by it; no TTFT is claimed.
   run.starv `stats_at_end.starved_slab`, the whole process.
-  yield     whether the boot's server log carries `Mover::reclaim`'s one line for the lever.
+  yld       whether the boot's server log carries `Mover::reclaim`'s one line for the lever.
 
 Medians of four boots, `[min-max]`:
 
@@ -155,7 +156,7 @@ THE MID-RUN IDLE FILL, WHERE THE FLOOR WOULD SHOW IF IT STILL BIT
 ----------------------------------------------------------------
   arm    one1.idle fill MiB        one1 flex before the prefill (used/cap)  idle promotions
   base   691.5 [690.0-693.0]       707.8 / 707.8                          521
-  seed   497.8 [491.8-505.4]       470.6 / 707.0                          364
+  seed   497.8 [491.8-505.4]       470.6 / 707.0                          364.5
   floor  497.1 [496.3-502.4]       521.4 / 704.0                          336
   yield  500.9 [491.8-502.4]       517.6 / 704.8                          335
 
@@ -190,9 +191,12 @@ EXCLUSIONS
   cells (prefill 17-18 starvations at floor 0, 39-40 at floor 128) are the same shape as the arms
   here, and their value is the per-dispatch `free` figure `/stats` does not expose; they are quoted
   for that only.
+- `trace-f0` and `trace-f128` were each launched twice under the same name (driver lines 1-16), so
+  the archived pair is the second launch of each; the four boots all ran, two are kept.
 - The yield image is built from `2bdd4f04`, the head of branch `f17-lever`. The delivered branch,
   `f17-floor-yields`, is F16's tip plus this directory and the two doc records: the lever is not on
-  it.
+  it. Its `Mover::reclaim` sets the flag before the recall has run, so a recall that fails still
+  spends the floor; a follow-up would set it after, which no boot in this phase exercised.
 
 REPLAY
 ------
