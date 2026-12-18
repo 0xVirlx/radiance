@@ -119,7 +119,12 @@ The options:
   backend), `ngram-placement: ram` locks a copy of it in RAM (47.7 GiB for Qwen3.8-Flash-Next, far
   past Docker's default memlock limit). Without the limit raised, `auto` reads the table from the
   container and `ram` refuses the start. On the cards the copy is pinned memory the cards read,
-  which the limit does not count. The compose files set it.
+  which the limit does not count. The compose files set it. A container cannot raise a *hard*
+  limit, so rootless podman ignores this flag when the session's `LimitMEMLOCK` is finite (8 MiB on
+  a stock `user@.service`): the engine then logs one warning that the pinned host range stays
+  swappable. Raise the limit above the container (`LimitMEMLOCK=infinity` in a `user@.service`
+  drop-in, rootful podman, or `CAP_IPC_LOCK`); see `docs/IMPLEMENTATION.md`, "The pinned host pool,
+  RLIMIT_MEMLOCK, and the one stall nobody measured".
 - `--network host`: the server binds the host's addresses directly, IPv4 and IPv6, with no NAT in
   front of it.
 
