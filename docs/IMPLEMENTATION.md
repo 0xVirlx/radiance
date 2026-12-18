@@ -187,9 +187,13 @@ and the stager's counter is the observable to watch when the guard is changed.
 
 ## The pinned host pool, RLIMIT_MEMLOCK, and the one stall nobody measured
 
-Every run from F4 on logs one warning, identical in both arms of every image:
+Every run in `bench/` logs one warning, identical in both arms of every image (50 of the 51 server
+logs there; the one without is a 90-byte verify stub):
 `the pinned range 0x... (21.78 GiB) could not be locked against swap (mlock2: Cannot allocate
-memory), RLIMIT_MEMLOCK is 8.00 MiB`. What it is about, and what it does and does not explain.
+memory), RLIMIT_MEMLOCK is 8.00 MiB`. The range is 21.78 GiB where the host pool is 20480 MiB plus
+the 1.78 GiB non-routed placement, and 10.95 GiB where it was 10240 MiB plus the 970 MiB token
+embedding; the rest of the line never changes. What it is about, and what it does and does not
+explain.
 
 **The range.** `pin_pieces` (`core/device/aql.cpp`) maps private anonymous memory, advises huge
 pages, sets `MADV_DONTFORK`, calls `mlock2(MLOCK_ONFAULT)`, prefaults it from four threads, and then
@@ -211,38 +215,48 @@ locked copy in `core/format/table_copy.cpp`. No `mlockall` anywhere. For the hos
 call is the only thing protecting the range from reclaim.
 
 **The 8 MiB does bite, and it bites at the call.** `do_mlock` charges the whole requested length
-against `RLIMIT_MEMLOCK` before it looks at `MLOCK_ONFAULT`, so it is a budget for the range, not
-for the pages faulted in: measured on this host with `bench/mlock2-probe.c` (no card), 8 MiB passes
-with `VmLck: 8192 kB`, 9 MiB and 64 MiB return `ENOMEM` with `VmLck: 0 kB`, and 21.78 GiB fails by
-2700x and locks nothing. The 8 MiB is the *hard* limit of the session (`LimitMEMLOCK=8388608` on
-`user@1000.service`), and a container cannot lift a hard limit: rootless podman's
-`--ulimit memlock=-1:-1` lowers a ceiling it cannot raise, which is why the flag was in every run's
-command line and had no effect. To actually lock it, raise it above the container:
-`LimitMEMLOCK=infinity` in a `user@.service` drop-in, rootful podman, or the same key on a systemd
-unit; `CAP_IPC_LOCK` bypasses it and `lockable_room` already treats it as a bypass.
+against `RLIMIT_MEMLOCK` before it applies `MLOCK_ONFAULT`, so the limit is a budget for the range
+and not for the pages faulted in. `bench/mlock2-probe.c` shows it for fresh mappings up to 256 MiB
+(no card): 8 MiB passes with `VmLck: 8192 kB`, 9 MiB and 64 MiB return `ENOMEM` with `VmLck: 0 kB`.
+The 21.78 GiB request is that accounting over a larger range, not a measured case of it; what the
+engine logged for the real call is `mlock2: Cannot allocate memory`, `RLIMIT_MEMLOCK is 8.00 MiB`,
+and nothing locked. On this host the soft and hard limits are both 8 MiB (`LimitMEMLOCK=8388608` on
+`user@1000.service`; the warning itself reports only the soft one), so a container asking for
+`-1:-1` gets what it inherits: every run passed the flag and the container still reported
+`memlock 8.00 MiB`. To lock the range the limit has to be raised above the container --
+`LimitMEMLOCK=infinity` in a `user@.service` drop-in, a rootful runtime, or the same key on a
+systemd unit -- or the process handed `CAP_IPC_LOCK`, which `do_mlock` checks, `lockable_room`
+already treats as a bypass, and rootless podman does not grant.
 
-**F11's outlier: `short_a.B` of `f11p2-v2-r2` rep 0, 383.94 ms TTFT (server 383.2).** Against
-106.5 ms for the same cell in the other rep and 111.3-122.2 ms in the other main runs; the `/stats`
-trace is flat until t=291 ms and the first expert dispatch lands at 291.1 ms where every other
-`short_a.B` dispatches at 27.8-29.6 ms, so ~262 ms passed on the host before anything reached the
-card, with the arena fill already paid in the idle cell before it and this request's own counters
-indistinguishable from its neighbours'.
+**F11's outlier: `short_a.B` of `f11p2-v2-r2` rep 0, 383.94 ms client TTFT (server `ttft_ms`
+383.62).** Against 106.5 ms for the same cell in the other rep and 111.3-122.2 ms in the other main
+runs. The `/stats` trace, sampled every ~26 ms, is still flat at its 266.9 ms sample and first moves
+at 293.4 ms (`dispatches` 720 -> 760), where every other `short_a.B` records a dispatch at
+27.8-29.6 ms: some 260 ms in which nothing the counters see happened after admission. That does not
+prove the card was idle, only that the engine counted nothing on it. The arena fill was already
+paid in the idle cell before it, and this request's own counters are indistinguishable from its
+neighbours'.
 
 **Verdict: requires bench, and it does not reopen F11.** By code the hypothesis is possible on
 this host and cannot be dismissed: the range is not locked, no `mlockall` backs it, and the mirror
 does not pin. By code it is also not established: nothing in the record shows the pool moving to
-swap. The warning is in all nine runs and all 112 arms, 108 of them without any stall; three of the
-four stalls of this class are in the *base* image, which does not carry `b8904ea4`, so none of them
-is attributable to it; and the nine boot-time readings of `/proc/swaps` in those server logs creep
-1.22 to 1.41 GiB across the whole session with no step at the stall, on a host reporting 21 GiB of
-available memory and an unlimited cgroup. A reclaim needs pressure that nothing here records.
+swap. The warning is in all nine runs and all 112 arms, 108 of them with no stall, so it cannot be
+what selects an arm; three of the four stalls of this class are in the *base* image, which does not
+carry `b8904ea4`, so the change is not a necessary cause -- and the fourth is no more proof of it
+than the third is. The swap figures those logs carry are boot-time snapshots (from `/proc/meminfo`,
+via the engine's sysinfo), not a witness of the stall: 1.22 GiB at 00:39 and 1.41 GiB at 01:11,
+01:12, 01:14 and 01:15, the same level either side of the stall's run, on a host reporting 21 GiB
+of available memory with an unlimited cgroup. A reclaim needs pressure nothing here records, and a
+round trip out to swap and back would leave that level as it is, so those readings bound the
+session without settling the minute.
 
-The measurement that would close it is one run, parked because it needs a card: boot with the
-limit raised (drop-in or rootful), then read `/proc/<pid>/status` `VmLck` and
-`/proc/<pid>/smaps_rollup`, and sample `/proc/vmstat` `pswpin`/`pswpout` and `/proc/swaps` every
-250 ms across the 3 s idle of the same cell; then repeat with the limit left at 8 MiB. A stall that
-coincides with `pswpin` and a non-zero `VmLck` on the first is the pool, and the fix is the limit;
-a flat `pswpin` with the stall still there is not this, and the counters above say where to look
-next. Until that run exists, F11 stands closed on its mechanism -- counted bytes and the idle
-window, not the timing delta -- and no number in it moves.
+The measurement that would close it is one run, parked because it needs a card. Boot with the
+limit raised and confirm the lock took (`VmLck` near 21.78 GiB in `/proc/<pid>/status`, no refusal
+in the log); then, in a second boot with the limit left at 8 MiB, sample the pool's own mapping in
+`/proc/<pid>/smaps` (`Swap:` on that range, not the system total) and `/proc/vmstat`
+`pswpin`/`pswpout` every 250 ms across the 3 s idle of the same cell, with a `/proc/<pid>/smaps_rollup`
+before and after. A `Swap:` that grows on that range while the stall happens, and never grows in
+the locked boot, is the pool; a flat `Swap:` with the stall still there is not this -- and `pswpin`
+alone cannot say which mapping moved. Until that run exists, F11 stands closed on its mechanism --
+counted bytes and the idle window, not the timing delta -- and no number in it moves.
 

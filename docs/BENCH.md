@@ -13,12 +13,13 @@ reopened see [`IMPLEMENTATION.md`](IMPLEMENTATION.md).
 ## The case that wrote this rule
 
 F11 (`bench/f11-arena-idle/`) made nine runs. The first, `base-gate` at 00:39, was to be the gate
-for the whole phase. `bench-f11.py` was then rewritten in place at 00:56 to add the idle-window
-trace, and the earlier revision was gone: it had never left `/tmp`, and `/tmp` held no copy. The
-run can still be checked (same results schema, same four scenarios by two reps, same cadence, its
-numbers inside the later base runs' spread), but it cannot be *diffed*, so it is excluded from
-every statistic in that phase's SUMMARY and kept only as a qualitative check. One copy of a 20 KB
-script, taken in the same minute as the run, would have cost nothing.
+for the whole phase. `bench-f11.py` was then rewritten in place at 00:56, and the earlier revision
+was gone: it had never left `/tmp`, and `/tmp` held no copy. The run can still be read on its own
+terms (same results schema, same four scenarios by two reps, same cadence), but it cannot be
+*diffed*, so it is excluded from every statistic in that phase's SUMMARY and kept only as a
+qualitative check -- and its own numbers on the cell it quotes sit above, not inside, the later
+base runs' band (149.8 and 156.1 ms against 117.5-140.2). One copy of a 20 KB script, taken in the
+same minute as the run, would have cost nothing.
 
 The rule that follows: **copy the script and the config into the phase directory before the run,
 and edit the copy, never the file that has already produced a result.** A run whose script cannot
@@ -37,14 +38,16 @@ bench/
     <run>-server.log.gz      the container's own log per run
     <run>-bench.log.gz       the client's per-request trace
     <run>-results.json.gz    the client's JSON, the numbers in the SUMMARY
-    loadavg.txt, *-peak-temp.txt, *-sysinfo.txt, *-dmesg-tail.log.gz, smoke.json, *.raw
+    loadavg.txt, *-peak-temp.txt, *-sysinfo.txt, *-dmesg-tail.log.gz, smoke.json.gz, *.raw
 ```
 
 - **Plain**: scripts, YAML, `SUMMARY.txt`, and the small host evidence (load average, peak junction
   temperature, sysinfo, dmesg tails, a smoke response). They are read, diffed and quoted, and they
   are small.
-- **Gzipped**: `*.log`, `*-results.json`, and the other JSON a run wrote. They are the bulk and they
-  are text: `zcat`, `zgrep` and `zless` read them directly.
+- **Gzipped**: `*.log`, `*-results.json`, and the other JSON a run wrote -- `smoke.json`,
+  `response.json` included. They are the bulk and they are text: `zcat`, `zgrep` and `zless` read
+  them directly. The SUMMARYs written before this migration name those files as they were in
+  `/tmp`, without the `.gz`.
 - **Shared, at the root**: `qwen4-df2.eprof` and `seccomp-radiance.json`. Nine phases copied that
   `.eprof` and eleven copied that profile byte for byte; the copies were dropped and one of each is
   kept. A phase that used a *different* profile of either kind keeps its own copy in its directory
@@ -62,28 +65,43 @@ podman run -d --name radiance-f11 ... \
   localhost/radiance:gfx1030 --config /bench/f11-arena-idle/config.yaml
 ```
 
-Thirteen phases came here from `/tmp/radiance-bench` at 11 MB; gzipping and dropping the duplicate
-profiles left 3.7 MB. One file here is not a phase: `mlock2-probe.c`, the no-card program that
-backs the `RLIMIT_MEMLOCK` claim in [`IMPLEMENTATION.md`](IMPLEMENTATION.md).
+That works where every file a config names is at the root of the tree -- F11, the F4/F8 phases, and
+the F3 arms that used only the shared profile. A phase whose config names a profile from its own
+directory replays with the phase directory mounted instead, the two shared files copied or
+bind-mounted into it -- which is what those phases' own `run-*.sh` did.
+`bench/f3-p3/config-iq3r.yaml` is the example: it wants `/bench/qwen4.eprof` and
+`/bench/qwen4-iq3r-stats-<run>.eprof`, and both live in `bench/f3-p3/`.
+
+The archive is complete for what each phase wrote, not uniform: `bench/f3-p1` kept neither its
+script nor a YAML, and the two smoke phases kept no YAML. Those three can be read, not replayed --
+which is why the rule below comes first.
+
+Thirteen phases came here from `/tmp/radiance-bench`: 11 MB by `du` at the time, 2.9 MB of file
+content in git after gzipping (233 `.gz` files) and dropping the nine duplicate `.eprof` and eleven
+duplicate seccomp copies, all counted during the migration. One file here is not a phase:
+`mlock2-probe.c`, the no-card program that backs the `RLIMIT_MEMLOCK` claim in
+[`IMPLEMENTATION.md`](IMPLEMENTATION.md).
 
 The `run-*.sh` scripts are kept as they ran, so they still name `/tmp/radiance-bench/...` paths and
 copy the profile and `.eprof` next to themselves; the snippet above is how a replay works now.
 
 ## The phases
 
+Times are the host's local clock (CET), as the mtimes of the files each phase wrote record them.
+
 | Phase | When | Question it answered | Where the verdict is |
 |---|---|---|---|
 | `f3-p1` | 12-16 09:34 | Podman seccomp: does the radiance profile keep `io_uring`? | `SUMMARY.txt` (written from the logs at migration), `seccomp-v2-verify.log.gz` |
-| `f3-p2` | 12-16 09:42 | Expert pinning: `expert-pin-top` 0.25/0.35/0.40 against a control, two repeats | `SUMMARY.txt` table, per-run JSON |
+| `f3-p2` | 12-16 09:42 | Expert pinning: `expert-pin-top` 0.25/0.35/0.40 against a control, pin 0.35 measured three times | `SUMMARY.txt` table, per-run JSON |
 | `f3-p3` | 12-16 10:01 | IQ3R-v4 + MTP u2 vs IQ4R-v4 + DFlash2 u3, head to head, interleaved | `SUMMARY.txt`; IQ4R-v4 adopted as the daily config |
-| `f4-main-smoke` | 12-16 12:55 | Does main serve after the F4 integration? | `smoke.json`, `SUMMARY.txt` (migration note) |
+| `f4-main-smoke` | 12-16 12:55 | Does main serve after the F4 integration? | `smoke.json.gz`, `SUMMARY.txt` (migration note) |
 | `f4-p1` | 12-16 12:59 | Copyless residents on/off, three interleaved pairs | `SUMMARY.txt` |
 | `f4-p2` | 12-16 13:07 | Adaptive DFlash2 (`u3`/`u7`) vs fixed `u3` | `SUMMARY.txt` |
 | `f4-p2b` | 12-16 13:16 | The same A/B again as three interleaved pairs, start order alternated | `SUMMARY.txt` |
 | `f4-p3` | 12-16 13:56 | VRAM queue accounting A/B; one page fault and one GPU hang kept as evidence | `SUMMARY.txt`, `base-r1-crash-*`, `base-r2-hang-*` |
 | `f5-main-smoke` | 12-16 18:21 | tok/s smoke on the rebuilt main, against the F4 baseline | `SUMMARY.txt` |
 | `f7-xp-validate` | 12-16 23:22 | Do the F6 xprefetch counters move for one request? | `server.log.gz` line quoted in `SUMMARY.txt` (migration note) |
-| `f7-pair2` | 12-16 23:30 | main vs `base-r1`, one sequential AB | `SUMMARY.txt` (confounded by 5.2 GiB of desktop VRAM) |
+| `f7-pair2` | 12-17 23:30 | main vs `base-r1`, one sequential AB | `SUMMARY.txt` (confounded by 5.2 GiB of desktop VRAM) |
 | `f8-pair2` | 12-17 23:41 | main vs `base-r1`, six balanced AB/BA pairs, watchdog on | `SUMMARY.txt` |
 | `f11-arena-idle` | 12-18 00:39 | The activation arena's loan and idle fill, nine runs over two builds and a base image | `SUMMARY.txt`; `base-gate` excluded, see above |
 

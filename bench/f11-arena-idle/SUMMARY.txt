@@ -36,10 +36,11 @@ exists (the bench dir is not versioned, the file was overwritten in place). What
 agrees with the later runs: same results schema, same 4 scenarios x 2 reps, same 2 warmups, same
 cadences (stats trace 26.5 ms, idle sampling 250 ms), and base-image behaviour (idle H2D +0,
 flex 0/0 -> 0/0, B pays 822-829 MiB). But the revision cannot be diffed, so the run is excluded
-from every statistic here. It would not change one: its short_a.B reads 152.9 ms and 824 MiB,
-at the top of the base range of the other four runs (128.6-152.9 ms) and 4 MiB above their
-743-820 MiB; both sit inside the spread those four runs show between themselves. Kept as a
-qualitative check only.
+from every statistic here. It would change no verdict, and it does sit above the band rather than
+inside it: its short_a.B rep medians are 149.8 and 156.1 ms against 117.5-140.2 ms for the other
+four base runs, and 824 MiB against their 743-820 MiB. [Corrected at the F13 review: this note
+read "at the top of the base range ... (128.6-152.9 ms)", which counted the 152.9 it was
+comparing.] Kept as a qualitative check only.
 
 === MEDIANS, 2nd build vs base (base-v2-r1/r2 + f11p2-v2-r1/r2, N=4 each; rerun 00:39 excluded) ===
 cell             TTFT ms base -> main   per-request H2D MiB base -> main   note
@@ -90,15 +91,16 @@ cell in rep 2 and 111.3-122.2 ms in the other main runs. What the trace says:
   - leading hypothesis, not tested: every run logs one warning, "the pinned range 0x... (21.78 GiB)
     could not be locked against swap (mlock2: Cannot allocate memory), RLIMIT_MEMLOCK is 8.00 MiB",
     identical in base and main, and run-f11.sh's `--ulimit memlock=-1:-1` did not take under
-    rootless podman. A 3 s idle is exactly when the kernel may evict those swappable "pinned" pages,
-    and the next request's first touch would fault them back: a host stall of this shape and size.
-    Testable next time by fixing the memlock limit and reading /proc/<pid>/smaps_rollup, or by
-    checking Swap out/in in /proc/vmstat across the idle window.
+    rootless podman (the 8 MiB is the session's hard limit; a container cannot raise it). A 3 s idle
+    is exactly when the kernel may evict those swappable "pinned" pages, and the next request's
+    first touch would fault them back: a host stall of this shape and size. Closed as REQUIRES BENCH
+    in docs/IMPLEMENTATION.md, which carries the measurement (the pool's own `Swap:` in smaps, not
+    the system total) and the reason it is not attributed to b8904ea4.
   - trigger: none reachable without another GPU run; no counter distinguishes it.
-Recorded as NOT REPRODUCIBLE and excluded from the medians above: with it (N=4) short_a.B main
-reads 114.8 ms, without it (N=3) 111.3 ms, i.e. -10.8% or -13.5% against the base 128.6 ms. It
-does not move the verdict, which is mechanism-based: counted bytes and the idle window, not a
-timing delta.
+Recorded as NOT REPRODUCIBLE and kept in the medians above, with what it costs stated here:
+short_a.B main reads 114.8 ms with it (N=4) and 111.3 ms without it (N=3), -10.8% or -13.5%
+against the base 128.6 ms, and 71 or 59 MiB of per-request H2D. It does not move the verdict,
+which is mechanism-based: counted bytes and the idle window, not a timing delta.
 
 === VERDICT ===
 The change does what it claims, and it is visible by counting, not by timing: the same bytes move,
@@ -112,6 +114,10 @@ closed by mechanism: no ABBA re-measurement of the 5% is pending (see docs/ABBA.
 ~4.8 h, parked).
 
 === FILES ===
-  config.yaml, run-f11.sh, bench-f11.py, seccomp-radiance.json, qwen4-df2.eprof
-  <run-id>-bench.log / -results.json / -server.log per run (9 runs)
+  config.yaml, run-f11.sh, bench-f11.py; seccomp-radiance.json and qwen4-df2.eprof one level up
+    (bench/), shared by every phase -- mount bench/ at /bench and the config's paths resolve
+  <run-id>-bench.log.gz / -results.json.gz / -server.log.gz per run (9 runs), gzipped at migration
   base-gate-*: excluded (see above)
+  f11-build.log.gz / f11-build-v2.log.gz: the two image builds behind the one tag, 879341eb (first,
+    00:56, the *-r1/*-r2 runs) and cb729a79 (second, 01:10, the *-v2-* runs). This is the evidence
+    for the tag-overwrite note above.

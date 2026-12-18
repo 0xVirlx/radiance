@@ -113,8 +113,12 @@ VERDICT (decode): SIN DIFERENCIA DETECTABLE; INCONCLUSO BAJO ~8,7%
   +0.16, BA -21.19 / -12.23 / -6.36. The bias is the size of the effect being sought, so this
   dataset cannot separate the change from the order it ran in.
 - Low-VRAM settled regime (p4-p6, VRAM 1.62-2.27 GiB, held 1.85-2.44 GiB, slab 2192-2611) mixes 2 AB
-  with 1 BA, which is exactly the mix in which the order term cancels: its paired med D +0.16 tok/s
-  (decodeMean base med 140.29 vs main med 141.95) is that cancellation, not evidence of parity.
+  with 1 BA, and the order term does not cancel there: main ran second in two of the three pairs, so
+  the position bias above is mostly in its favour. Its paired med D +0.16 tok/s (decodeMean base med
+  140.29 vs main med 141.95) is no evidence of parity -- a real main deficit would be masked by the
+  same bias -- and the cell is too small to separate either way. [Corrected at the F13 review: this
+  note read "which is exactly the mix in which the order term cancels ... is that cancellation",
+  which does not hold for 2 AB + 1 BA.]
   Same for pure step latency ms/step: base 25.03 vs main 24.86 (-0.7%), inside the floor.
 - The ANCOVA's covariate is collinear with position: slab_slots rose monotonically through the
   suite (783 -> 2611), so it tracks order, not arm: in every AB pair the second arm held more slab
