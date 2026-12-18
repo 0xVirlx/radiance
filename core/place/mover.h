@@ -322,6 +322,19 @@ struct MoverConfig {
     bool turnover_adaptive = false;
     int  turnover_floor = RAD_PLACE_SHADOW_SLOTS;
 
+    /* Free slots of a class's slab the fill stops short of, on top of the working reserve and the
+     * turnover slots (Mover::balance). 0 leaves the fill as it was; the engine sets it to two
+     * dispatches at the full move budget.
+     *
+     * The turnover reserve follows the swaps lately asked for, and a request's first steps ask for
+     * more than it can answer: a prefill credits every routed layer at once, so the heat engine
+     * proposes a full move budget for the next two or three dispatches, while the slots those
+     * promotions took come back only when their quarantine clears. A fill that takes everything
+     * past the steady-state reserve is spent by the second dispatch and every promotion of the
+     * third finds nothing -- the starvation the boot fill was charged with in F15. This is the
+     * room it leaves for that burst, in slots. */
+    int  fill_floor = 0;
+
     /* Copyless-resident experts: every movable expert keeps a host copy (a pool slot) for life,
      * seeded from the slab at load if resident, so a demotion is a copyless drop -- no D2H. The
      * planner charges both the slab and the host copy. Off by default (classic overflow pool). */
@@ -609,6 +622,11 @@ public:
         for (const ClassPools& cp : pools_) n += cp.n_turn * cp.stride;
         return n;
     }
+    /* Free slots in a class's slab, over every segment: what the fill has left and a swap can land
+     * in now -- the working reserve, the turnover slots and MoverConfig::fill_floor. */
+    int64_t free_slots(size_t klass) const {
+        return klass < pools_.size() ? pools_[klass].slab.n_free() : 0;
+    }
     /* The loan that covers every slot carved from this lender; more would sit empty. Zero when
      * nothing is carved. */
     int64_t loan_ceiling(int lender) const;
@@ -617,8 +635,10 @@ public:
      * engine never proposes, since its decisions need a victim. Every free slot past the turnover
      * slots is filled in one call, hottest units first, since an empty slot wastes VRAM every
      * step. The turnover slots stay free for the engine's swaps; filled, they would cap the move
-     * rate at the shadow slots. When fewer than the working plus turnover slots are free, the
-     * coldest lent units are dropped (an address change, never a copy). */
+     * rate at the shadow slots. So does MoverConfig::fill_floor, when it is above them: the fill is
+     * what a request's first steps spend, and a floor the fill respects is room they would
+     * otherwise have to wait a quarantine for. When fewer than the working plus turnover slots are
+     * free, the coldest lent units are dropped (an address change, never a copy). */
     int balance(HeatEngine* heat);
 
     /* retire() then balance() for an idle rank, so a loan made while idle is filled before the

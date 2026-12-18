@@ -2186,6 +2186,8 @@ struct LoanRig {
     /* MoverConfig::turnover_adaptive and its floor, for the test of it. */
     bool        adaptive = false;
     int         floor = 0;
+    /* MoverConfig::fill_floor, for the test of it. */
+    int         fill_floor = 0;
 
     explicit LoanRig(int n_expert = 8) : hf(n_expert) {}
 
@@ -2195,6 +2197,7 @@ struct LoanRig {
         MoverConfig mc;
         mc.turnover_slots = turnover;
         mc.turnover_adaptive = adaptive;
+        mc.fill_floor = fill_floor;
         if (adaptive) mc.turnover_floor = floor;
         RAD_TRY(m.init(hf.f.prog, hf.plan, mc));
         RAD_TRY(rad_stream_create(&compute, 0));
@@ -2390,6 +2393,100 @@ TEST(the_turnover_slots_stay_free_and_are_rebuilt_by_drops) {
     CHECK_EQ(r.m.stats().d2h_bytes, d2h);                          /* nothing crossed the link */
     CHECK_EQ(resident_count(r.h, r.hf.plan), full - 2);
     CHECK_EQ(r.m.flex_used_bytes(), (slots - 4) * r.hf.plan.classes[0].stride);
+}
+
+/* MoverConfig::fill_floor: the free slots the boot fill leaves for a request's first swap burst.
+ * The turnover reserve follows the swaps lately asked for, so before the first dispatch it is only
+ * its floor -- one step's move budget -- while a request's first steps propose a full budget each
+ * and the slots they take come back only when their quarantine clears. The engine raises this one
+ * to two dispatches at the full move budget (engine_load.cpp); here it is set by hand, on a slab
+ * whose candidates outnumber its slots, so the floor is what stops the fill. */
+TEST(the_fill_stops_at_its_free_slot_floor) {
+    LoanRig r(24);
+    r.turnover = 2;
+    r.fill_floor = 4;
+    CHECK_OK(r.build());
+    const size_t kc = (size_t)r.hf.plan.units[(size_t)r.hf.unit_of_expert(0)].slab_class;
+    const int64_t stride = r.hf.plan.classes[kc].stride;
+    const int64_t slots = r.m.flex_capacity() / stride;
+    CHECK(r.pooled() > slots);      /* room, not candidates, is what ends the fill */
+
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
+        CHECK_OK(r.dispatch());
+    for (int k = 0; k < 4; ++k) CHECK_OK(r.dispatch());
+    /* Four free slots: the two the turnover keeps, the one working slot, and the floor's own.
+     * The slots the floor adds hold nothing -- they are room, not a reserve of copies. */
+    CHECK_EQ(r.m.free_slots(kc), (int64_t)4);
+    CHECK_EQ(r.m.turnover_slots(), (int64_t)2);
+    CHECK_EQ(r.m.flex_used_bytes(), (slots - (4 - 1)) * stride);   /* 1 shadow slot is fixed */
+
+    /* It is a floor on the fill's room, not a second turnover: nothing was dropped to reach it
+     * (the drain's target is still the working plus turnover slots). */
+    CHECK_EQ(r.m.stats().dropped, (uint64_t)0);
+}
+
+/* And it is not added to the turnover reserve: once the swaps asked for make that reserve larger
+ * than the floor, the fill fills to the reserve as it always did, and gives the slots back when
+ * the swaps stop. */
+TEST(the_fill_floor_does_not_add_to_the_turnover_reserve) {
+    LoanRig r(24);
+    r.turnover = 4;
+    r.adaptive = true;
+    r.floor = 1;
+    r.fill_floor = 4;
+    CHECK_OK(r.build());
+    const size_t kc = (size_t)r.hf.plan.units[(size_t)r.hf.unit_of_expert(0)].slab_class;
+    CHECK(r.m.flex_capacity() / r.hf.plan.classes[kc].stride > 4);
+
+    auto settle = [&](int64_t proposed, int steps) {
+        for (int k = 0; k < steps; ++k) {
+            r.m.swap_demand(proposed);
+            CHECK_OK(r.dispatch());
+        }
+        for (Deadline dl; any_busy(r.h, r.hf.plan) && !dl.passed();) CHECK_OK(r.dispatch());
+        for (int k = 0; k < 8; ++k) CHECK_OK(r.dispatch());
+    };
+
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    /* Quiet: the turnover keeps its floor of one, so the fill's free-slot floor is what is left. */
+    settle(0, 12);
+    CHECK_EQ(r.m.turnover_now(), (int64_t)1);
+    CHECK_EQ(r.m.free_slots(kc), (int64_t)4);
+    CHECK_EQ(r.m.stats().dropped, (uint64_t)0);
+
+    /* Two swaps a step ask for four: the reserve passes the floor and the fill fills to it. */
+    settle(2, 600);
+    CHECK_EQ(r.m.turnover_now(), (int64_t)4);
+    CHECK_EQ(r.m.free_slots(kc), (int64_t)5);
+
+    /* Quiet again: the reserve falls back under the floor and the fill leaves it there. */
+    settle(0, 800);
+    CHECK_EQ(r.m.turnover_now(), (int64_t)1);
+    CHECK_EQ(r.m.free_slots(kc), (int64_t)4);
+}
+
+/* A floor at or under the reserve the fill already keeps changes nothing: it is a floor on the
+ * fill's room, not a second turnover. */
+TEST(a_fill_floor_under_the_turnover_reserve_leaves_the_fill_alone) {
+    int64_t free_slots[2] = { 0, 0 };
+    int64_t used[2] = { 0, 0 };
+    for (int k = 0; k < 2; ++k) {
+        LoanRig r(24);
+        r.turnover = 2;
+        r.fill_floor = k ? 2 : 0;
+        CHECK_OK(r.build());
+        const size_t kc = (size_t)r.hf.plan.units[(size_t)r.hf.unit_of_expert(0)].slab_class;
+        CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+        for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
+            CHECK_OK(r.dispatch());
+        for (int i = 0; i < 4; ++i) CHECK_OK(r.dispatch());
+        free_slots[k] = r.m.free_slots(kc);
+        used[k] = r.m.flex_used_bytes();
+    }
+    CHECK_EQ(free_slots[1], free_slots[0]);
+    CHECK_EQ(used[1], used[0]);
+    CHECK(free_slots[0] >= (int64_t)2);     /* the turnover slots, whatever the floor says */
 }
 
 namespace {

@@ -1748,6 +1748,12 @@ int Engine::load_weights() {
         /* The lent slots kept free for swaps follow the swaps asked for (mover.h): a rank that
          * holds nearly all its experts gets the idle ones back as residents. */
         mc.turnover_adaptive = true;
+        /* The boot fill leaves the slab room for the first request's swap burst (mover.h:
+         * MoverConfig::fill_floor): two dispatches at the full move budget, which is what a
+         * request's first steps propose before its demotions' quarantine has cleared. Below that
+         * the fill takes the slots the second and third dispatch's promotions need and the stager
+         * counts them starved (F16, bench/f16-stager-floor/). */
+        mc.fill_floor = 2 * RAD_PLACE_MOVES_PER_STEP;
         /* Copyless-resident experts: keep a host copy of every movable expert for life, so a
          * demotion is a copyless drop (no D2H). --copyless-residents. */
         mc.copyless_residents = cfg_.copyless_residents;
