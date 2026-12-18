@@ -2193,12 +2193,12 @@ int Mover::balance(HeatEngine* heat) {
          * trying to hand back. */
         if (drained) { touched = true; continue; }
 
-        /* ---- Then fill every free slot past the working reserve, the turnover slots and the
-         * free-slot floor. The floor is not a drain's: short_by above keeps the turnover's own
-         * reserve, so nothing is dropped to rebuild it -- the fill only stops taking slots. */
-        const int64_t floor_short =
-            std::max<int64_t>(0, (int64_t)cfg_.fill_floor - (cp.n_work + turn));
-        const int64_t room = cp.slab.n_free() - cp.n_work - turn - floor_short;
+        /* ---- Then fill every free slot past the working reserve and the turnover slots, and not
+         * past the free-slot floor. The floor is not a drain's: short_by above keeps the
+         * turnover's own reserve, so nothing is dropped to rebuild it -- the fill only stops taking
+         * slots. */
+        const int64_t room = std::min(cp.slab.n_free() - cp.n_work - turn,
+                                      cp.slab.n_free() - fill_floor_slots(cp));
         RAD_TRY(fill(c, room, heat));
         if (room > 0) touched = true;
     }

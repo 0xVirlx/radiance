@@ -2421,9 +2421,53 @@ TEST(the_fill_stops_at_its_free_slot_floor) {
     CHECK_EQ(r.m.turnover_slots(), (int64_t)2);
     CHECK_EQ(r.m.flex_used_bytes(), (slots - (4 - 1)) * stride);   /* 1 shadow slot is fixed */
 
-    /* It is a floor on the fill's room, not a second turnover: nothing was dropped to reach it
-     * (the drain's target is still the working plus turnover slots). */
-    CHECK_EQ(r.m.stats().dropped, (uint64_t)0);
+    /* It is a floor on the fill's room, not a second turnover: a swap that takes one of the four
+     * leaves three -- under the floor, at the working plus turnover slots -- and the drain still
+     * asks for nothing and the fill does not take the slot back. A drain that targeted the floor
+     * would drop a resident for it. */
+    int32_t pooled = -1;
+    for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size() && pooled < 0; ++u)
+        if (r.h.tier(u) == Tier::HostPinned && !r.h.busy(u)) pooled = u;
+    REQUIRE(pooled >= 0);
+    const uint64_t quarantined = r.m.stats().quarantined;
+    const int64_t dropped = (int64_t)r.m.stats().dropped;
+    const int64_t used = r.m.flex_used_bytes();
+    CHECK_OK(r.m.begin_dispatch(r.d++, &r.h));
+    Swap take;
+    take.promote = pooled;
+    CHECK_OK(r.m.issue(take, &r.h));
+    CHECK_OK(r.m.balance(&r.h));
+    for (int k = 0; k < 4; ++k) CHECK_OK(r.dispatch());
+    CHECK_EQ(r.m.free_slots(kc), (int64_t)3);
+    CHECK_EQ(r.m.stats().dropped, (uint64_t)dropped);
+    CHECK_EQ(r.m.stats().quarantined, quarantined);
+    CHECK_EQ(r.m.turnover_slots(), (int64_t)2);
+    CHECK(r.m.flex_used_bytes() >= used);
+}
+
+/* A floor larger than a class's own slab would leave the fill nothing to do, and a class with no
+ * resident expert holds nothing for a swap to demote: the floor is bounded by half the class's
+ * covered slots, so a small class still fills. */
+TEST(a_fill_floor_larger_than_the_class_still_fills_half_of_it) {
+    LoanRig r(24);
+    r.turnover = 2;
+    r.fill_floor = 1000;
+    CHECK_OK(r.build());
+    const size_t kc = (size_t)r.hf.plan.units[(size_t)r.hf.unit_of_expert(0)].slab_class;
+    const int64_t stride = r.hf.plan.classes[kc].stride;
+    const int64_t slots = r.m.flex_capacity() / stride;
+
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
+        CHECK_OK(r.dispatch());
+    for (int k = 0; k < 4; ++k) CHECK_OK(r.dispatch());
+    /* Half of what the class covers stays free and the other half holds residents: without the
+     * bound the fill would issue nothing at all and the class would stay empty. */
+    const int64_t free_ = r.m.free_slots(kc);
+    CHECK(r.m.flex_used_bytes() > 0);
+    CHECK(free_ > r.m.turnover_slots());
+    CHECK(free_ >= slots / 2);
+    CHECK(r.m.fill_floor_bytes() > 0);
 }
 
 /* And it is not added to the turnover reserve: once the swaps asked for make that reserve larger
