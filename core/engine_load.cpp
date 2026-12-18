@@ -1730,6 +1730,9 @@ int Engine::load_weights() {
     std::vector<LoadRun> runs;
     std::vector<StagedWeight> staged;
     int64_t n_out = 0;      /* destination overruns reported, capped */
+    /* Ranks whose plan is dynamic (a rank that may fill a slot) and, of them, the ones the profile
+     * seeded. The boot fill needs the second count to be the first. */
+    int64_t dynamic_ranks = 0, seeded_ranks = 0;
 
     /* ============================================================== the walk */
     for (auto& r : ranks_) {
@@ -1767,7 +1770,15 @@ int Engine::load_weights() {
         HeatParams hp;
         hp.seed_profile = !expert_profile_.empty();
         RAD_TRY(r->heat.init(r->plan, hp));
-        if (r->heat.seeded()) heat_seeded_ = true;
+        /* The boot fill is unlocked only when *every* rank that can move a unit has evidence. With
+         * TP a profile that names fewer experts than a rank holds (profile_to_local drops the ones
+         * it does not) leaves that rank cold, and relaxing the guard on any rank's word would
+         * promote blind there -- the exact fill the guard exists to stop. Decided once the walk is
+         * through, at the end of this function. */
+        if (r->heat.enabled()) {
+            ++dynamic_ranks;
+            if (r->heat.seeded()) ++seeded_ranks;
+        }
 
         /* Every destination must lie inside the weights pool. A copy past its end targets memory
          * the process does not own, which on this driver does not fault: the copy never completes
@@ -2111,6 +2122,13 @@ int Engine::load_weights() {
     RAD_INFO("load: %lld weights, %s placed from %s of %s read", (long long)n_loaded,
              humanb(total).c_str(), humanb(read_bytes).c_str(),
              file_ ? "container" : "checkpoint");
+    /* A dynamic rank with a cold ranking keeps F11's guard: one such rank and the fill before the
+     * first step would be blind there, which no rank's evidence makes safe. */
+    heat_seeded_ = dynamic_ranks > 0 && seeded_ranks == dynamic_ranks;
+    if (dynamic_ranks > 0 && seeded_ranks > 0 && !heat_seeded_)
+        RAD_WARN("--expert-profile seeded %lld of %lld rank(s); the boot fill stays off until every "
+                 "rank that can fill has a ranking", (long long)seeded_ranks,
+                 (long long)dynamic_ranks);
     if (side_)
         RAD_INFO("load: %lld weight share(s), %s, read from the weight sidecar %s instead of the container "
                  "(--weight-sidecar; summed over ranks)", (long long)n_side, humanb(side_bytes).c_str(),

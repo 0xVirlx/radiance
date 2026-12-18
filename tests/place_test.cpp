@@ -811,12 +811,26 @@ TEST(heat_warms_up_from_the_expert_profile_when_asked) {
      * before the first step. Expert 7 sits in the pool here. */
     CHECK(h.tier(hot) == Tier::HostPinned);
 
-    /* The seed decays like any other heat, and real routing outweighs it within a few dispatches:
-     * after one dispatch crediting the cold expert with 200 selections it leads. */
+    /* The seed decays exactly like any credited heat, and one dispatch crediting the cold expert
+     * outweighs it: the profile is a warm start, not a prior. The decayed values are asserted, so
+     * a decay constant that stopped applying would fail this and not merely reorder two experts. */
     const int32_t ids[1] = {5};
     const int32_t counts[1] = {200};
     h.observe_ids(0, ids, counts, 1);
+    CHECK(std::fabs(h.heat(cold) - 200.0f) < 1e-3f);
+    CHECK(std::fabs(h.heat(hot) - 0.125f * hp.credit_cap * hp.decay) < 1e-3f);
     CHECK(h.heat(cold) > h.heat(hot));
+
+    /* A share above 1.0 is not a share: the loader divides counts without checking their sum, and
+     * a wrapped sum would put one expert above every unit in the model. Refused, not seeded. */
+    HeatEngine over;
+    HeatParams ovp;
+    ovp.seed_profile = true;
+    for (MoveUnit& mu : hf.plan.units)
+        if (mu.expert == 4) mu.profile_share = 3.0f;
+    CHECK_OK(over.init(hf.plan, ovp));
+    CHECK_EQ((int)over.seeded_units(), 2);          /* the two 0.125 shares, not the 3.0 */
+    CHECK_EQ(over.heat(hf.unit_of_expert(4)), 0.0f);
 
     /* Without the flag the ranking starts cold and nothing is seeded, which is every run without
      * --expert-profile. */

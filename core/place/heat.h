@@ -97,12 +97,15 @@ struct HeatParams {
      * zero-heat tie. Off unless a profile was given, so a run without one is unchanged.
      *
      * The seed is `share * credit_cap`: the unit observe() credits in, one capped dispatch, not a
-     * converged steady state. An expert a layer routes every step settles near
-     * `credit_per_step / (1 - decay)` -- comfortably above a hot share's seed -- so the profile
-     * decides the boot fill and the first dozen or so dispatches, then decay (half-life ~14
-     * steps) spends its vote and real routing takes over, exactly as the planner's own warm start
-     * does. Absolute heat, so the seeds sit on the same scale as everything observe() later
-     * writes; a scale read off the ranking instead would leave the two incomparable. */
+     * converged steady state. It is read wherever a heat is read, which is intended -- the fill's
+     * order (`Mover::fill`), the hot VRAM cache's admission bar (`admit_hot`), the swap guards and
+     * ends (`step`, `pick`), the demotion victims and the pool donors -- because the profile is the
+     * same ranking the engine would have reached from routing, just earlier. Decay (half-life ~46
+     * dispatches at the shipped 0.985) spends the profile's vote over tens of dispatches rather
+     * than the first few: it is a warm start, not a prior, and real routing outweighs any seeded
+     * expert within a few dozen dispatches of it being routed consistently. Absolute heat, so the
+     * seeds sit on the same scale as everything observe() later writes; a scale read off the
+     * ranking instead would leave the two incomparable. */
     bool seed_profile = false;
 };
 

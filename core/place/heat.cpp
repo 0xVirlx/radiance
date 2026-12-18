@@ -175,9 +175,16 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
      * seeded positions on its first read. */
     if (params_.seed_profile) {
         float hottest = 0.0f;
+        int32_t refused = 0;
         for (size_t u = 0; u < n; ++u) {
             const MoveUnit& mu = plan.units[u];
             if (mu.expert < 0 || !(mu.profile_share > 0.0f)) continue;
+            /* A share is a fraction of its layer's selections, so 1.0 is the whole layer. The
+             * loader divides counts into shares without checking their sum (xstats.cpp), and a
+             * wrapped sum puts a share near 2^64/layer: multiplying that by credit_cap would make
+             * one expert outrank every unit in the model for the life of the run. Refused by name
+             * rather than seeded, in the same spirit as the planner's own profile checks. */
+            if (!(mu.profile_share <= 1.0f)) { ++refused; continue; }
             const int32_t p = pos_[u];
             if (p < 0) continue;
             const float h = mu.profile_share * params_.credit_cap;
@@ -185,6 +192,9 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
             hottest = std::max(hottest, h);
             ++n_seeded_;
         }
+        if (refused > 0)
+            RAD_WARN("heat engine: %d share(s) in the profile are above 1.0 (a layer's whole "
+                     "selection count); not seeded", (int)refused);
         seeded_ = n_seeded_ > 0;
         if (seeded_)
             RAD_INFO("heat engine: warm start from the profile: %d experts seeded, hottest heat "

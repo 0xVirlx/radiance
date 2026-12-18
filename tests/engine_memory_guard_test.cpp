@@ -197,7 +197,11 @@ struct EngineMemoryTestAccess {
     }
     static int save_checkpoints(Engine& e) { return e.save_checkpoints(); }
     static int sync_rank0(Engine& e) { return rad_stream_sync(e.ranks_[0]->ctx.stream()); }
-    static int setup_arena_idle_mover(Engine& e, std::vector<char>* arena_buf, int64_t* max_loan_out) {
+    /* `hot_expert`'s unit carries `hot_share` in the plan before the heat engine binds, so the
+     * engine's own seeding path -- not a hand-set flag -- is what the boot-fill tests exercise. */
+    static int setup_arena_idle_mover(Engine& e, std::vector<char>* arena_buf, int64_t* max_loan_out,
+                                      int32_t hot_expert = -1, float hot_share = 0.0f,
+                                      int64_t arena_mib = 6) {
         static const RadKernelInfo kDevInfo = { "fake_dev", "gemm", "gemm", "", "", "",
                                                 RAD_DOMAIN_DEVICE, 0, nullptr, 0, nullptr, 0,
                                                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
@@ -253,7 +257,11 @@ struct EngineMemoryTestAccess {
         cfg.host_pool_mib = 64;
         PlannerInput pin{ &prog, &cfg, 0, 1, nullptr, 0 };
         RAD_TRY(Planner(pin).plan(&rk.plan));
+        if (hot_expert >= 0)
+            for (MoveUnit& mu : rk.plan.units)
+                if (mu.expert == hot_expert) mu.profile_share = hot_share;
         HeatParams hp;
+        hp.seed_profile = hot_expert >= 0;
         RAD_TRY(rk.heat.init(rk.plan, hp));
         MoverConfig mc;
         mc.turnover_slots = 0;
@@ -261,7 +269,7 @@ struct EngineMemoryTestAccess {
         RAD_TRY(rk.mover.init(prog, rk.plan, mc));
         RAD_TRY(rk.mover.bind_compute_stream(rk.ctx.stream(), 0));
 
-        const int64_t buf_bytes = 6ll << 20;
+        const int64_t buf_bytes = arena_mib << 20;
         arena_buf->assign((size_t)buf_bytes, 0);
         LoanStrip st;
         st.top = arena_buf->data() + buf_bytes;
@@ -298,6 +306,14 @@ struct EngineMemoryTestAccess {
             if (rk.heat.tier(u) == Tier::VRAM) ++n;
         return n;
     }
+    static bool heat_seeded(const Engine& e) { return e.ranks_[0]->heat.seeded(); }
+    static Tier heat_tier(const Engine& e, int32_t unit) { return e.ranks_[0]->heat.tier(unit); }
+    static int32_t unit_of_expert(const Engine& e, int32_t expert) {
+        const auto& u = e.ranks_[0]->plan.units;
+        for (int32_t i = 0; i < (int32_t)u.size(); ++i)
+            if (u[(size_t)i].expert == expert) return i;
+        return -1;
+    }
     static bool any_expert_busy(const Engine& e) {
         const auto& rk = *e.ranks_[0];
         for (int32_t u = 0; u < (int32_t)rk.plan.units.size(); ++u)
@@ -305,6 +321,8 @@ struct EngineMemoryTestAccess {
         return false;
     }
     static void detach_mover(Engine& e) { (void)e.ranks_[0]->mover.detach_compute(); }
+    /* The load's own line (`heat_seeded_` from every dynamic rank's ranking). The test sets it
+     * here because it drives the idle tick without a container to load. */
     static void arena_set_heat_seeded(Engine& e, bool seeded) { e.heat_seeded_ = seeded; }
 };
 }
@@ -678,14 +696,28 @@ TEST(arena_tick_while_idle_lowers_floor_and_fills_without_kv_lending) {
  * fill before the first step must lend the arena and fill it once the heat engine is seeded: the
  * boot window is what the first request then inherits. */
 TEST(arena_tick_fills_before_the_first_step_when_the_ranking_is_seeded) {
+    /* The seeded path end to end: the share is in the plan, the engine's own `HeatEngine::init`
+     * seeds it, and the idle fill before any step promotes that unit first. The arena is one slot
+     * wide, so the promotion's identity is the whole ordering -- an unranked fill would have taken
+     * whichever unit its tie-break preferred. */
     Engine e(rad::Config{});
     std::vector<char> arena_buf;
     int64_t max_loan = 0;
-    REQUIRE_EQ(Access::setup_arena_idle_mover(e, &arena_buf, &max_loan), RAD_OK);
+    const int32_t hot_expert = 5;
+    REQUIRE_EQ(Access::setup_arena_idle_mover(e, &arena_buf, &max_loan, hot_expert, 0.5f,
+                                              /*arena_mib=*/3),
+               RAD_OK);
     const int32_t initial_resident = Access::resident_experts(e);
-    const uint64_t t0 = 1000000000ull;
+    CHECK(Access::heat_seeded(e));
+    const int32_t hot = Access::unit_of_expert(e, hot_expert);
+    CHECK(hot >= 0);
+    CHECK(Access::heat_tier(e, hot) != rad::Tier::VRAM);
+    /* Half of the wiring is the engine's own (`HeatEngine::init` reads the plan's shares, above);
+     * the other half is the load's `heat_seeded_`, set here because this fixture stages no
+     * container. The guard's own condition is what the rest of the test measures. */
+    Access::arena_set_heat_seeded(e, true);
 
-    Access::arena_set_heat_seeded(e, /*seeded=*/true);
+    const uint64_t t0 = 1000000000ull;
     Access::arena_set_state(e, 0, 0, 0);
     Access::arena_tick(e, t0 + 5000000000ull, /*idle=*/true);
     CHECK_EQ(Access::arena_loan(e), max_loan);
@@ -696,7 +728,13 @@ TEST(arena_tick_fills_before_the_first_step_when_the_ranking_is_seeded) {
         Access::arena_tick(e, t0 + 5000000000ull + (uint64_t)i * 100000000ull, /*idle=*/true);
     }
     CHECK(!Access::any_expert_busy(e));
-    CHECK(Access::resident_experts(e) > initial_resident);
+    /* Two slots past the working reserve. A cold fill takes the highest unit indices (the fill's
+     * tie-break inside a layer), i.e. experts 7 and 6; the seeded fill takes expert 5 first and 6
+     * is left pooled, which is the whole claim of the test. */
+    const int32_t promoted = Access::resident_experts(e) - initial_resident;
+    CHECK_EQ(promoted, 2);
+    CHECK(Access::heat_tier(e, hot) == rad::Tier::VRAM);
+    CHECK(Access::heat_tier(e, Access::unit_of_expert(e, 6)) != rad::Tier::VRAM);
 
     Access::detach_mover(e);
 }
