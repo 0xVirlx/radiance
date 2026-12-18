@@ -1875,7 +1875,9 @@ int Engine::step_loop() {
                 hold_point(&step_watch);
                 continue;
             }
-            expire_tick(rad_mono_ns());
+            const uint64_t now = rad_mono_ns();
+            expire_tick(now);
+            arena_tick(now, /*idle=*/true);
             loan_tick(/*idle=*/true);
             xflex_tick(/*busy=*/false);
             /* A request (or a cancel, a park, a quiet call) wakes the wait at once; otherwise it
@@ -3589,19 +3591,36 @@ int Engine::arena_level(int64_t rows) const { return arena_level_for(arena_rows_
 /* The arena loan grows only after large steps stop. A prefill is chunks with decode steps between,
  * and lending after every chunk would refill and recall the slab each time. So the floor (the
  * largest step seen) holds for two seconds after it was last reached, then falls to the latest
- * step's size. */
-void Engine::arena_tick(uint64_t now_ns) {
-    if (arena_rows_.size() <= 1) return;
-    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > 2000000000ull) {
-        arena_floor_ = arena_last_;
+ * step's size -- or to 0 while idle, so a short request that finished inside the two-second hold
+ * does not leave the arena unlent and push the fill burst onto the next request's decode. */
+void Engine::arena_tick(uint64_t now_ns, bool idle) {
+    if (arena_rows_.size() <= 1 || ranks_.empty()) return;
+    /* Do not fill the arena with unranked cold experts before the first step has run. */
+    if (idle && arena_floor_ns_ == 0) return;
+    const int64_t target = idle ? 0 : arena_last_;
+    if (target < arena_floor_ && now_ns >= arena_floor_ns_ &&
+        now_ns - arena_floor_ns_ > 2000000000ull) {
+        arena_floor_ = target;
         arena_floor_ns_ = now_ns;
     }
     const int level = arena_level(arena_floor_);
+    bool grew = false;
     for (auto& r : ranks_) {
         const int64_t want = r->arena_lent[(size_t)level];
         if (want <= r->mover.loan(Mover::kLendArena)) continue;
         if (rad_dev_set(r->device) < 0) continue;
         (void)r->mover.set_loan(Mover::kLendArena, want);
+        grew = true;
+    }
+    if (idle && (grew || (!lending_ && now_ns >= arena_idle_ns_ &&
+                          now_ns - arena_idle_ns_ >= 100000000ull))) {
+        arena_idle_ns_ = now_ns;
+        for (auto& r : ranks_) {
+            if (rad_dev_set(r->device) < 0) continue;
+            const int st = r->mover.idle_tick(&r->heat);
+            if (st < 0) RAD_WARN("rank %d: filling the arena's lent slots while idle: %s",
+                                 r->index, rad_strerror(st));
+        }
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
 }

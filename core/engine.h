@@ -1243,9 +1243,11 @@ private:
     /* The activation arena's loan (Engine::arena_step). `arena_rows_[k]` is the largest step Ctx
      * level k serves (level 0 is the full plan); empty when the arena lends nothing. The floor is
      * the largest recent step: the loan grows past it only after no step that large has run for a
-     * while, so a run of prefill chunks does not refill and recall the slab between chunks. */
+     * while, so a run of prefill chunks does not refill and recall the slab between chunks. `idle`
+     * also lowers the floor once the hold expires and drives each mover's idle fill, so the next
+     * small request does not inherit the fill burst on its first decode step. */
     int  arena_step(const RadBatch* b);
-    void arena_tick(uint64_t now_ns);
+    void arena_tick(uint64_t now_ns, bool idle = false);
     int  arena_level(int64_t rows) const;
     std::vector<int64_t> arena_rows_;
     /* The span's shared level (Engine::probe_arena_levels): the rows of the level a step of one
@@ -1255,6 +1257,7 @@ private:
     int64_t  arena_floor_ = 0;
     int64_t  arena_last_ = 0;
     uint64_t arena_floor_ns_ = 0;
+    uint64_t arena_idle_ns_ = 0;
     /* VRAM the budget reserves for allocations after start(), on top of --gpu-headroom-mib: the
      * step batch's staging (allocated by serve()) and what is built on first use, if ever (the KV
      * tiers' copy staging, the second compute lane's queue). Bring-up's final VRAM reading is

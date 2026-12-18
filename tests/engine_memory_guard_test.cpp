@@ -197,6 +197,114 @@ struct EngineMemoryTestAccess {
     }
     static int save_checkpoints(Engine& e) { return e.save_checkpoints(); }
     static int sync_rank0(Engine& e) { return rad_stream_sync(e.ranks_[0]->ctx.stream()); }
+    static int setup_arena_idle_mover(Engine& e, std::vector<char>* arena_buf, int64_t* max_loan_out) {
+        static const RadKernelInfo kDevInfo = { "fake_dev", "gemm", "gemm", "", "", "",
+                                                RAD_DOMAIN_DEVICE, 0, nullptr, 0, nullptr, 0,
+                                                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+        static KernelRow kDevRow{ &kDevInfo };
+        RAD_TRY(init(e, 1));
+        auto& rk = *e.ranks_[0];
+        Program& prog = rk.program;
+        prog.weights.resize(1);
+        prog.ctx.rank = 0;
+        prog.ctx.world_size = 1;
+        auto add_weight = [&](const std::string& name, int64_t bytes, int access, int32_t layer,
+                              int32_t expert) -> rad_weight {
+            WeightInfo wi;
+            wi.name = name;
+            wi.decl.dtype = RAD_U8;
+            wi.decl.rank = 1;
+            wi.decl.shape[0] = bytes;
+            wi.decl.access = access;
+            wi.decl.shard = RAD_SHARD_NONE;
+            wi.decl.group.layer = layer;
+            wi.decl.group.expert = expert;
+            wi.logical_bytes = bytes;
+            wi.align = RAD_ALIGN_UNIT;
+            prog.weights.push_back(std::move(wi));
+            return (rad_weight)(prog.weights.size() - 1);
+        };
+        auto add_op = [&](const std::string& name, const std::vector<rad_weight>& ws) {
+            OpInfo o;
+            o.op = name;
+            o.index = (int32_t)prog.ops.size();
+            o.weights = ws;
+            Band b;
+            b.hi = 1 << 20;
+            b.dom[RAD_DOMAIN_DEVICE].row = &kDevRow;
+            b.miss[RAD_DOMAIN_HOST] = "no host kernel";
+            o.bands.push_back(b);
+            for (rad_weight w : ws) {
+                if (prog.weights[w].first_use_op < 0) prog.weights[w].first_use_op = o.index;
+                prog.weights[w].last_use_op = o.index;
+            }
+            prog.ops.push_back(std::move(o));
+        };
+        constexpr int64_t kUnitBytes = 1ll << 20;
+        add_op("embed", { add_weight("token_embd.weight", kUnitBytes, RAD_ACCESS_VOCAB, -1, -1) });
+        for (int i = 0; i < 8; ++i) {
+            const rad_weight w = add_weight("blk.0.ffn_gate_exps." + std::to_string(i) + ".weight",
+                                            kUnitBytes, RAD_ACCESS_CONDITIONAL, 0, i);
+            add_op("moe_gemm", { w });
+        }
+        Config cfg;
+        cfg.placement = "expert_tiered";
+        cfg.vram_weights_mib = 7;
+        cfg.host_pool_mib = 64;
+        PlannerInput pin{ &prog, &cfg, 0, 1, nullptr, 0 };
+        RAD_TRY(Planner(pin).plan(&rk.plan));
+        HeatParams hp;
+        RAD_TRY(rk.heat.init(rk.plan, hp));
+        MoverConfig mc;
+        mc.turnover_slots = 0;
+        mc.turnover_adaptive = false;
+        RAD_TRY(rk.mover.init(prog, rk.plan, mc));
+        RAD_TRY(rk.mover.bind_compute_stream(rk.ctx.stream(), 0));
+
+        const int64_t buf_bytes = 6ll << 20;
+        arena_buf->assign((size_t)buf_bytes, 0);
+        LoanStrip st;
+        st.top = arena_buf->data() + buf_bytes;
+        st.bytes = buf_bytes;
+        st.unit_bytes = 1;
+        st.unit_tokens = 1;
+        RAD_TRY(rk.mover.lend_from(Mover::kLendArena, { st }));
+        const int64_t ceil_bytes = rk.mover.loan_ceiling(Mover::kLendArena);
+        if (ceil_bytes <= 0) return RAD_E_STATE;
+
+        e.lending_ = false;
+        e.arena_rows_ = { 2048, 1024, 256 };
+        rk.arena_lent = { 0, ceil_bytes / 2, ceil_bytes };
+        e.arena_floor_ = 2048;
+        e.arena_last_ = 2048;
+        e.arena_floor_ns_ = 1000000000ull;
+        e.arena_idle_ns_ = 0;
+        if (max_loan_out) *max_loan_out = ceil_bytes;
+        return RAD_OK;
+    }
+    static void arena_set_state(Engine& e, int64_t floor, int64_t last, uint64_t floor_ns) {
+        e.arena_floor_ = floor;
+        e.arena_last_ = last;
+        e.arena_floor_ns_ = floor_ns;
+    }
+    static void arena_tick(Engine& e, uint64_t now_ns, bool idle) { e.arena_tick(now_ns, idle); }
+    static int64_t arena_floor(const Engine& e) { return e.arena_floor_; }
+    static int64_t arena_loan(const Engine& e) { return e.ranks_[0]->mover.loan(Mover::kLendArena); }
+    static int64_t arena_flex_used(const Engine& e) { return e.ranks_[0]->mover.flex_used_bytes(); }
+    static int32_t resident_experts(const Engine& e) {
+        const auto& rk = *e.ranks_[0];
+        int32_t n = 0;
+        for (int32_t u = 0; u < (int32_t)rk.plan.units.size(); ++u)
+            if (rk.heat.tier(u) == Tier::VRAM) ++n;
+        return n;
+    }
+    static bool any_expert_busy(const Engine& e) {
+        const auto& rk = *e.ranks_[0];
+        for (int32_t u = 0; u < (int32_t)rk.plan.units.size(); ++u)
+            if (rk.heat.busy(u)) return true;
+        return false;
+    }
+    static void detach_mover(Engine& e) { (void)e.ranks_[0]->mover.detach_compute(); }
 };
 }
 using rad::Engine;
@@ -519,5 +627,49 @@ TEST(save_checkpoints_skips_cancelled_request_and_preserves_existing_slot) {
     for (int64_t i = 0; i < ck_bytes; ++i)
         if (slot0[i] != 0xA5) ++corrupted;
     CHECK_EQ(corrupted, 0);
+}
+
+TEST(arena_tick_while_idle_lowers_floor_and_fills_without_kv_lending) {
+    Engine e(rad::Config{});
+    std::vector<char> arena_buf;
+    int64_t max_loan = 0;
+    REQUIRE_EQ(Access::setup_arena_idle_mover(e, &arena_buf, &max_loan), RAD_OK);
+    const int32_t initial_resident = Access::resident_experts(e);
+    const uint64_t t0 = 1000000000ull;
+
+    /* Before any step has run (arena_floor_ns_ == 0), idle does not cold-fill the arena. */
+    Access::arena_set_state(e, 0, 0, 0);
+    Access::arena_tick(e, t0 + 5000000000ull, /*idle=*/true);
+    CHECK_EQ(Access::arena_loan(e), 0);
+    CHECK_EQ(Access::arena_flex_used(e), 0);
+    Access::arena_set_state(e, 2048, 2048, t0);
+
+    /* Inside the two-second hold, idle does not drop the floor or lend the arena. */
+    Access::arena_tick(e, t0 + 1500000000ull, /*idle=*/true);
+    CHECK_EQ(Access::arena_floor(e), 2048);
+    CHECK_EQ(Access::arena_loan(e), 0);
+    CHECK_EQ(Access::arena_flex_used(e), 0);
+
+    /* While busy with arena_last_ == 2048, crossing two seconds still holds the floor. */
+    Access::arena_tick(e, t0 + 2100000000ull, /*idle=*/false);
+    CHECK_EQ(Access::arena_floor(e), 2048);
+    CHECK_EQ(Access::arena_loan(e), 0);
+
+    /* Once idle past the two-second hold, the floor drops to 0, the arena lends, and idle_tick
+     * starts filling even when KV lending is off. */
+    Access::arena_tick(e, t0 + 2100000000ull, /*idle=*/true);
+    CHECK_EQ(Access::arena_floor(e), 0);
+    CHECK_EQ(Access::arena_loan(e), max_loan);
+    CHECK(Access::arena_flex_used(e) > 0);
+
+    /* Subsequent idle ticks at the 100 ms cadence retire the copies and publish residency. */
+    for (int i = 1; i <= 500 && Access::any_expert_busy(e); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Access::arena_tick(e, t0 + 2100000000ull + (uint64_t)i * 100000000ull, /*idle=*/true);
+    }
+    CHECK(!Access::any_expert_busy(e));
+    CHECK(Access::resident_experts(e) > initial_resident);
+
+    Access::detach_mover(e);
 }
 RAD_TEST_MAIN()
