@@ -200,15 +200,15 @@ pool donors -- because it is the same ranking the engine would have reached from
 `base seed guard guard seed base`, four boots an arm, Qwen4-35B-A3B IQ4R-V4 at 16 GB. `base` is
 F11's image, `seed` is the change, and `guard` is a third image built for the phase only: the guard
 dropped and the ranking left cold, i.e. F11's unguarded build without its other differences. The
-fill lands between `start()` and `/health`, so it is already paid at the first `/stats`: 652-676 MiB
+fill lands between `start()` and `/health`, so it is already paid at the first `/stats`: 652-677 MiB
 and 431-447 promotions with `dispatches` still 0 in every seed and guard boot, 0 and 0 in every
 base boot. The first request of the process (56-token prompt, `max_tokens: 64`) then reads:
 
 | arm | boot fill MiB | its H2D MiB | its streamed MiB | its routed experts resident | `starved_slab` |
 |---|---|---|---|---|---|
-| base  | 0           | 863-940 | 1907-2339 | 94.9-95.9% | 0        |
-| seed  | 652-676     | 375-446 | 1572-1938 | 95.8-96.6% | 64       |
-| guard | 651-666     | 577-679 | 2037-2389 | 94.8-95.5% | 95-97    |
+| base  | 0           | 862-940 | 1906-2340 | 94.9-95.9% | 0        |
+| seed  | 652-677     | 375-447 | 1572-1939 | 95.8-96.6% | 64       |
+| guard | 651-666     | 576-680 | 2036-2390 | 94.8-95.5% | 95-97    |
 
 H2D, promotions and starvation separate the three arms with no overlap; streamed MiB and hit rate
 overlap at the boundary (seed's worst boot against base's best), so they say "no worse than base,

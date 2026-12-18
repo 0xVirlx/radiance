@@ -4,15 +4,15 @@ F15 boot fill: a seeded ranking makes the window before the first token worth fi
 VERDICT
 -------
 With `--expert-profile` loaded, the idle fill before the first step is now ranked, and the window
-between `start()` and the first token is no longer dead time. The engine copies 652-676 MiB into
+between `start()` and the first token is no longer dead time. The engine copies 652-677 MiB into
 the slab before any request arrives (four boots; `base` copies 0), and the first request of the
-process pays 375-446 MiB of H2D instead of 863-940, promotes 245-294 units instead of 568-619, and
+process pays 375-447 MiB of H2D instead of 862-940, promotes 245-294 units instead of 568-619, and
 finds 95.8-96.6% of its routed experts already resident against base's 94.9-95.9%.
 
 The ranking is what pays, not the guard's removal. A third arm with the guard dropped and the
 ranking left cold (`guard`) fills the same 651-666 MiB in the same 430-440 promotions and is worse
-than base on the counters that matter: first-request H2D 577-679 MiB, streamed 2037-2389 MiB against
-seed's 1572-1938, and the least hit rate of the three arms (94.8-95.5%). A blind fill spends the same
+than base on the counters that matter: first-request H2D 576-680 MiB, streamed 2036-2390 MiB against
+seed's 1572-1939, and the least hit rate of the three arms (94.8-95.5%). A blind fill spends the same
 link bytes on the wrong experts.
 
 Over a whole boot the seed is a small net saving: cumulative H2D 11844 MiB median for base against
@@ -38,7 +38,7 @@ WHY THE FILL LANDS WHERE IT DOES
 `arena_floor_ns_ == 0`, its proxy for "no routing evidence". It now returns only while that AND the
 ranking is cold (`!heat_seeded_`, decided at the end of the load from every rank that can move a
 unit). The fill is issued from the idle loop between `start()` and the HTTP server's `/health`, so
-it is already paid when the first `/stats` is read: `stats_at_ready.h2d_mib` 652-676 with
+it is already paid when the first `/stats` is read: `stats_at_ready.h2d_mib` 652-677 with
 `dispatches_at_ready` 0 in all four seed boots, 0 and 0 in all four base and all four guard boots.
 The 3 s sampled after `/health` is empty in every arm (`boot.idle` H2D 0). The number this file
 quotes as "the boot fill" is therefore `stats_at_ready`, not the JSON's `boot_fill` key, which is
@@ -58,6 +58,9 @@ WHAT WAS RUN (images, script, config)
   guard   localhost/radiance:gfx1030-f15g    label revision `5271d5f5`
           (branch `f15-guard-only2`: the guard dropped, the ranking cold -- not for merge)
   image IDs per arm: `<run>-image-labels.json.gz`; the revision is also in `<run>-sysinfo.txt`.
+  The seed image was built from `efccbe71`; the commits after it hold only this directory and
+  the two docs, so `git diff --stat efccbe71..HEAD -- core/ lib*/ arch/ plugin/ tools/
+  kernelcommon/ CMakeLists.txt build.sh docker/` is empty and the image carries HEAD's engine.
 
   script   bench-f15.py    F11's script, the scenario list replaced: one `boot` cell per process
                             (first request after 3 s of idle, no warmup before it) and two
