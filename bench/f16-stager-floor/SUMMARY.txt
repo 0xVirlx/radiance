@@ -19,8 +19,9 @@ extra starvations as "the first request's 64 units coming back" is an interpreta
 archived tests: the counters do not follow a unit across two requests, and the only measured
 difference at that instant is the opposite sign from what the borrowing story needs -- the floor
 arm's lent range is *fuller*, holding 43.96 MiB more of the same loan than F15 (521.38
-[515.31-528.95] against 477.43 [445.59-483.48] MiB used, i.e. 181.88 against 230.38 MiB free),
-which is consistent with more promotions finding no slot but does not say which units they are.
+[515.31-528.95] against 477.43 [445.59-483.48] MiB used, so 181.88 against 230.38 MiB of the class's
+capacity stays free, medians per boot), which is consistent with more promotions finding no slot
+but does not say which units they are.
 Over the whole process the change is still a net reduction -- 56 [55-62] starved against F15's 88
 [83-103] and base's 12.5 [12-31].
 

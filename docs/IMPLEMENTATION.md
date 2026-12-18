@@ -288,8 +288,8 @@ its own experts, 4.37 GiB behind the link. Whether the extra starvations are the
 units coming back is not measured: the counters do not follow a unit across requests, and the one
 difference recorded at that instant points the other way -- `flex_mib` counts bytes held, so the
 floor arm's lent range is fuller, 521.38 [515.31-528.95] against 477.43 [445.59-483.48] MiB used,
-181.88 against 230.38 MiB free -- which is consistent with the recall costing more when there is
-more lent, and not proof of which units pay.
+which leaves 181.88 against 230.38 MiB of the class's capacity free (medians per boot) -- consistent
+with the recall costing more when there is more lent, and not proof of which units pay.
 
 
 ## The pinned host pool, RLIMIT_MEMLOCK, and the one stall nobody measured
