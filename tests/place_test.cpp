@@ -2489,6 +2489,13 @@ TEST(the_fill_floor_bounds_half_of_what_the_fill_can_take) {
     const size_t kc = (size_t)r.hf.plan.units[(size_t)r.hf.unit_of_expert(0)].slab_class;
 
     CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    /* Five resident slots, four shadow, three of the ring and the rig's six lent ones: fourteen
+     * covered, of which the ring's three are the class's own and never free. Written out so the
+     * arithmetic below does not lean on the accessor it is checking. */
+    CHECK_EQ(r.m.covered_slots(kc), (int64_t)14);
+    CHECK_EQ(r.m.fillable_slots(kc), (int64_t)11);
+    const int64_t free_before = r.m.free_slots(kc);
+    CHECK(free_before > (int64_t)5);            /* the ring and the fill's room, all free */
     for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
         CHECK_OK(r.dispatch());
     for (int k = 0; k < 4; ++k) CHECK_OK(r.dispatch());
@@ -2496,7 +2503,10 @@ TEST(the_fill_floor_bounds_half_of_what_the_fill_can_take) {
     /* The ring is inside the covered range the loan extends and is never free, so what the fill
      * can take is three slots fewer than that range. */
     const int64_t covered = r.m.covered_slots(kc);
+    CHECK_EQ(covered, (int64_t)14);
     CHECK_EQ(covered - r.m.fillable_slots(kc), (int64_t)3);
+    CHECK_EQ(free_before, (int64_t)7);            /* the ring is held, the rest free */
+    CHECK_EQ(r.m.free_slots(kc), (int64_t)5);
     /* Half of the slots the fill may take, and strictly fewer than half of every covered slot: the
      * staging ring is not room the fill ever had. */
     CHECK_EQ(r.m.free_slots(kc), r.m.fillable_slots(kc) / 2);

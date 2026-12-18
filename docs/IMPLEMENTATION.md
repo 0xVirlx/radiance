@@ -267,11 +267,12 @@ seed boot and 0 in base, `h2d_mib` 411 [409-442] against seed's 383 [369-399] an
 of it is now the room the burst lands in, and the request buys those experts back on its own
 routing, which is why its hit rate is F15's within the band.
 
-**The two targets cannot both hold, and the phase says which one it kept.** The fill and the
-reserve are the same slots, and every free slot the fill leaves is one promotion of the burst: the
-sweep in that directory (one image, `RADIANCE_F16_FLOOR` from the environment, five boots) reads
-fill 611.33 MiB with 32 starvations at a floor of 96 slots, 0 starvations at 128 (564.42 MiB), and
-F15's 650.67 MiB with 64 at a floor that does not bite. 600 MiB of fill lies between the first two,
+**None of the sampled settings got both, and the phase says which target it kept.** The fill and
+the reserve are the same slots, and every free slot the fill leaves is one promotion of the burst,
+so the two are the same currency: the sweep in that directory (one image,
+`RADIANCE_F16_FLOOR` from the environment, five boots) reads fill 611.33 MiB with 32 starvations at
+a floor of 96 slots, 0 starvations at 128 (564.42 MiB), and F15's 650.67 MiB with 64 at a floor that
+does not bite. 600 MiB of fill lies between the first two,
 in a gap the five boots do not sample: a straight line across it puts 600 MiB at about 24
 starvations, which is interpolation on two points, and the sweep's own loan moved 700.22-710.83 MiB
 besides. The phase ships zero starvation at 559 MiB.
@@ -285,8 +286,10 @@ and base's 12.5 [12-31], which is F15's 64 in the first request less the 32 adde
 starvation has moved out of the first token's path into a step that stages 4471 MiB [4402-4556] of
 its own experts, 4.37 GiB behind the link. Whether the extra starvations are the first request's
 units coming back is not measured: the counters do not follow a unit across requests, and the one
-difference recorded at that instant is that the floor arm's lent pool has 44 MiB more free room
-(521.38 [515.31-528.95] against 477.43 [445.59-483.48] MiB).
+difference recorded at that instant points the other way -- `flex_mib` counts bytes held, so the
+floor arm's lent range is fuller, 521.38 [515.31-528.95] against 477.43 [445.59-483.48] MiB used,
+181.88 against 230.38 MiB free -- which is consistent with the recall costing more when there is
+more lent, and not proof of which units pay.
 
 
 ## The pinned host pool, RLIMIT_MEMLOCK, and the one stall nobody measured

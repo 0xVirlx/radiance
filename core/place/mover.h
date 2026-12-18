@@ -1076,9 +1076,11 @@ private:
     /* Promote the hottest pooled units of one class into up to `room` free slots. */
     int  fill(size_t klass, int64_t room, HeatEngine* heat);
     /* The slots of a class's slab the fill may ever take: the covered ones less the staging slots
-     * LayerStager owns, which sit inside segment zero's target and are never in the free list. A
-     * non-movable class claims its staging out of the slab at init, the same slots by the time the
-     * fill runs; counting them would bound the floor by room no fill can have. */
+     * LayerStager owns. A movable class reserves its ring at init, inside segment zero's target
+     * and never in the free list. A non-movable class keeps the ring in the free list until
+     * reserve_layer_stage() takes it, which lowers `n_work` by the same count, so the fill's room
+     * is unchanged across the claim and only the covered side has to be corrected. Either way the
+     * ring is room no fill can have, and counting it would bound the floor by half of it. */
     int64_t fillable_slots(const ClassPools& cp) const {
         return std::max<int64_t>(cp.slab.covered() - (int64_t)cp.layer_stage_slots.size(), 0);
     }

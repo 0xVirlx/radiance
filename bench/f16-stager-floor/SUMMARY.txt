@@ -17,9 +17,12 @@ only difference between the arms, so it is what put them there. That prefill sta
 [4402-4556] of its own experts and the swap it starves waits behind 4.37 GiB of them. Reading the
 extra starvations as "the first request's 64 units coming back" is an interpretation that nothing
 archived tests: the counters do not follow a unit across two requests, and the only measured
-difference at that instant is that the floor arm's lent pool has 44 MiB more free room than F15's
-(521.38 [515.31-528.95] against 477.43 [445.59-483.48] MiB). Over the whole process the change is
-still a net reduction -- 56 [55-62] starved against F15's 88 [83-103] and base's 12.5 [12-31].
+difference at that instant is the opposite sign from what the borrowing story needs -- the floor
+arm's lent range is *fuller*, holding 43.96 MiB more of the same loan than F15 (521.38
+[515.31-528.95] against 477.43 [445.59-483.48] MiB used, i.e. 181.88 against 230.38 MiB free),
+which is consistent with more promotions finding no slot but does not say which units they are.
+Over the whole process the change is still a net reduction -- 56 [55-62] starved against F15's 88
+[83-103] and base's 12.5 [12-31].
 
 **The phase does not meet "boot fill >= ~600 MiB" and says so with the sweep's nearest samples.**
 The fill and the reserve are the same slots: the loan the fill draws from is fixed, so leaving room
@@ -114,9 +117,10 @@ WHAT WAS RUN (images, script, config)
           (the sweep image: floor from the environment, not for merge)
   The image identifiers above are what `podman inspect --format {{.Image}}` returned while the
   suite ran; they are not in the archived files, which carry the tag in `f16-driver.log.gz` and the
-  label revision in `<run>-image-labels.json` (`org.opencontainers.image.revision`, `d91bc3a8` for
-  every floor boot). The 12 boots ran `d91bc3a8`; the commits after it hold this directory, the two
-  docs, and one review fix in `mover.h` that cannot move this model's floor: it bounds half by the
+  label revision in `<run>-image-labels.json` (`org.opencontainers.image.revision`: `f11-p2v2` in
+  the four base boots, `efccbe71` in the four seed boots, `d91bc3a8` in the four floor boots). The
+  floor boots ran `d91bc3a8`; the commits after it hold this directory, the two docs, and one
+  review fix in `mover.h` with its test that cannot move this model's floor: it bounds half by the
   slots the fill can take less its staging ring, the ring is capped at two slots
   (`RAD_PLACE_STAGE_RING`) and the routed experts' class covers over 3100, so its half stays over
   1500 either way.
@@ -159,8 +163,8 @@ THE BOOT CELL, 4 BOOTS AN ARM (`<run>-results.json.gz`)
   B.*       the first request of the process, a 56-token prompt with `max_tokens: 64`: its own
             `/stats` deltas, `hit % = routed_res / routed`.
   TTFT      client SSE first chunk and the server's own `ttft_ms`. Nine of the twelve agree to
-            0.42 ms; base-b2b separates them by 0.78 ms and floor-b2a by 1.73 ms (connection and
-            SSE overhead), and base-b1a by 1246 ms (a stall).
+            within 0.43 ms; base-b2b separates them by 0.78 ms and floor-b2a by 1.73 ms
+            (connection and SSE overhead), and base-b1a by 1246 ms (a stall).
 
 Medians of four boots, `[min-max]`:
 
@@ -206,11 +210,12 @@ THE MID-RUN CELLS (`one1`, after a 3 s idle)
   `one1.A` is the 1320-token prefill, and this is where the change's cost sits: `arena_step` recalls
   the arena's loan for a step that size (the flex cap drops to 15.16 MiB in every arm), and a
   promotion then has nowhere to land. Base starves 0 there, F15 24 [19-39], this change 56 [55-62].
-  Measured immediately before the prefill, the lent pool reads 477.43 MiB [445.59-483.48] in the
-  seed arm, 521.38 [515.31-528.95] in the floor arm -- 44 MiB deeper -- and 705.52
-  [703.25-713.86] in base, whose arena loan is still covering it. Why 44 MiB more free room comes
-  with 32 more starvations is not something these counters answer: the difference is recorded and
-  the mechanism left open.
+  Measured immediately before the prefill (`flex_mib` is bytes held, out of a capacity that is the
+  same ~705 MiB in all three arms): seed holds 477.43 [445.59-483.48], the floor 521.38
+  [515.31-528.95] -- 43.96 MiB more of the loan, so 181.88 MiB free against 230.38 -- and base
+  705.52 [703.25-713.86], the loan lent and filled whole. A fuller slab that then loses its loan
+  to the recall is where the 32 extra starvations would come from, and that is an interpretation:
+  the counters record the difference and do not name the units.
   The floor does not touch the mid-run idle fill (one1.idle 499 against F15's 496): after a request
   `turn_now` is still at the value its demand left it, so the floor's `max()` does not bite.
 
@@ -244,10 +249,12 @@ HEALTH
   (fault|reset)"` over all 17 `*-dmesg-tail.log.gz` matches nothing, which is not the same as a
   proof that nothing faulted. `WATCHDOG_ABORT` never appeared; the watchdog was armed before the
   first request in every boot.
-- Peak junction 61-100 °C over the 17 boots (`<run>-peak-temp.txt`; the lows are the arms that
-  finished before the card warmed). The desktop's VRAM was read before every arm and read
-  0.73-1.07 GiB across the 17 (`f16-driver.log`); the container's own use is in `<run>-host.txt`.
-  Host load 3.2-10.4 on 20 threads across the 17 boots (`<run>-host.txt`).
+- Peak junction 61-94 °C over the 17 boots (`<run>-peak-temp.txt`; the lows are the arms that
+  finished before the card warmed). One-minute host load 3.44-7.49 on 20 threads across the 17
+  (`<run>-host.txt`). The driver's 12 start records read 0.70-1.00 GiB of VRAM in use before the
+  arm (`f16-driver.log.gz`; the five sweep boots were launched by `sweep-floor.sh` and have no such
+  record). That reading is device-wide, so it is what the desktop held, not what the container did;
+  the container's own allocations are its log's "device allocations" line.
 
 EXCLUSIONS
 ----------
@@ -255,9 +262,10 @@ Two earlier runs of this same 12-boot design were superseded, and no table below
 either. The first ran the code before the review's first round (`ec259ffb`) and is gone. The second
 ran `fe5f943a`, and its compressed artifacts are still recoverable from Git at `2fd78114`; measured
 there, its floor arm read 555.34-559.88 MiB of fill, 414.61-426.72 MiB of first-request H2D and
-55-59 prefill starvations, against this suite's 555.34-562.90, 408.56-441.85 and 55-62. The bands
-are not contained in one another: the two suites are two samples of the same design, not one
-reproducing the other. The suite above ran the branch's tip, `d91bc3a8`.
+55-59 prefill starvations, all three inside this suite's 555.34-562.90, 408.56-441.85 and 55-62.
+This suite's bands extend past the earlier ones rather than reproducing them, which is what two
+samples of a design this noisy look like; the tables above quote only this suite. The suite ran
+the branch's tip, `d91bc3a8`.
 
 What the later commits change is checkably inert for this model: the fill's room is now counted per
 class and its half bound comes from the slots a class covers rather than free-plus-held
