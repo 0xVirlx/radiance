@@ -370,17 +370,34 @@ the prefill reads 60 [55-60] against F16's 56 [54-57] -- and `f16-floor-sweep` (
 image that reads the floor from `RADIANCE_F16_FLOOR` and on which the floor was chosen. Neither is
 merged, neither is deleted: reviving the lever does not mean re-deriving it.
 
-**What F18's review changed, and why the measurement still stands.** `HeatEngine::seeded()` held to
-every share written, and it is what unlocks the boot fill (`Engine::heat_seeded_`).
-`--expert-pin-top` marks the profile's own hottest experts `movable = false` (`planner.cpp`), and an
-expert resident from the start is no promotion candidate either, so a profile that named only those
-unlocked the boot fill with every candidate `Mover::fill` sorts still at zero -- exactly the blind
-fill the guard before the first step exists to stop. `seeded()` now holds to the seeds that are
-movable and in the pinned pool (`seeded_fillable_units()`), while every share is still written into
-the ranking, so the fill's order, the other readers of a heat and every figure above stand: the
-measured boots seeded 9114 experts into a plan whose fill promotes out of the lent slab
-(`seed-b1a-server.log.gz`'s warm-start line), which leaves the fillable count non-zero in every
-boot of the two archives, and the guard's answer unchanged.
+**What F18's review changed, and why the measurement still stands.** Two things. First,
+`HeatEngine::seeded()` held to every share written, and it is what unlocks the boot fill
+(`Engine::heat_seeded_`). `--expert-pin-top` marks the profile's own hottest experts `movable =
+false` (`planner.cpp`), and an expert resident from the start is no promotion candidate either, so a
+profile that named only those unlocked the boot fill with every candidate `Mover::fill` sorts still
+at zero -- exactly the blind fill the guard before the first step exists to stop. `seeded()` now
+holds to the seeds that are movable and in the pinned pool (`seeded_fillable_units()`), while every
+share is still written into the ranking, so the fill's order, the other readers of a heat and every
+figure above stand: the measured boots seeded 9114 experts into a plan whose fill promotes out of
+the lent slab (`seed-b1a-server.log.gz`'s warm-start line), which leaves the fillable count non-zero
+in every boot of the two archives, and the guard's answer unchanged. What that certificate does
+*not* claim is written down at `seeded()`: it ranks the fill's head, not every candidate, and says
+nothing about a class the profile never names -- a sparse profile leaves its own tail on ties, and
+the bound on what that costs is `MoverConfig::fill_floor`, which leaves a request's first burst its
+slots whatever the ranking says. The strict version -- a share for every class the fill can reach --
+is left open on purpose: no profile is known to satisfy it, and turning the boot fill off for the
+ones that do not would be a change the phase is not allowed to measure.
+
+Second, and this one was the reviewed code's own wording rather than its behaviour: `fill_room_bytes`
+was documented as a lower bound on the loan's unheld room, and it is not one. It subtracts the
+*adaptive* turnover (`turn_now`), the accounting in `Engine::xflex_tick` before the floor subtracted
+the *configured* one (`n_turn`), and a pool smaller than the slab leaves slots free with nothing to
+fill them; so the fill's figure can sit above the older one, and a growth gate on it alone would
+defer a growth the code before the floor made. The gate now takes the smaller of the two
+(`configured_turnover_bytes()` is the older figure, restored), which is the same statement the code
+made before -- do not grow while the fill still wants room -- with the newer, per-class measurement
+only where it is the stricter side. `xflex_cap_` is 0 in this configuration, so no measured boot ran
+the path either way.
 
 **What the next phase inherits as an open decision.** The only lever the measurements left is the
 prefill's own swap policy -- bound a step's proposals by the slab's free slots, or drain before
