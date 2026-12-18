@@ -2676,32 +2676,47 @@ TEST(fill_room_bytes_is_the_fill_s_room_and_not_the_loans_headroom) {
  * figure counts slots the accounting before the floor did not. Engine::xflex_tick therefore gates a
  * growth on the smaller of the two (`std::min` in the code), so a low or bounded reserve cannot defer
  * a growth the older accounting made. */
-/* A pool smaller than the slab leaves free slots with nothing to promote, and room that stays
+/* A pool smaller than the slab leaves free slots with nothing to promote, and room that would stay
  * positive for the life of the run. Engine::xflex_tick gates a growth step on this figure, so a fill
- * that reports the reserve's slots as room would defer the loan's growth forever -- a stall, not a
- * fill. Hence `promotable_slots`: the room is bounded by the units there are. */
-TEST(fill_room_bytes_is_zero_when_nothing_is_left_to_promote) {
-    LoanRig r(24, /*vram_mib=*/64);  /* every expert resident: the pinned pool starts empty */
+ * that reported the reserve's slots as room would defer the loan's growth forever -- a stall, not a
+ * fill. The class has to get there honestly: `lend_from` carves at most as many slots as the class
+ * has candidates, but two lenders carve independently, so a second loan gives the class more slots
+ * than units and the fill runs out of candidates with slots still free. */
+TEST(fill_room_bytes_is_zero_when_the_pool_runs_out_before_the_slab_does) {
+    Loan second;                     /* outlives the mover: its stretches are the fleet's loan */
+    LoanRig r(6);
+    CHECK_OK(r.build());
+    CHECK_OK(r.m.lend_from(Mover::kLendFleet, second.strips));
+    const size_t kc = (size_t)r.hf.plan.units[(size_t)r.hf.unit_of_expert(0)].slab_class;
+    const int64_t stride = r.hf.plan.classes[kc].stride;
+
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    CHECK_OK(r.m.set_loan(Mover::kLendFleet, Loan::kAll));
+    for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
+        CHECK_OK(r.dispatch());
+    for (int k = 0; k < 8; ++k) CHECK_OK(r.dispatch());
+
+    /* Every candidate is resident, slots are still free and the loan still offers them ... */
+    CHECK(r.m.flex_used_bytes() > 0);
+    CHECK_EQ((int)r.m.promotable_slots(kc), 0);
+    CHECK(r.m.free_slots(kc) > 1);   /* more than the working reserve alone */
+    /* ... and the room the fill reports is none of it, because there is no unit to put in it. The
+     * bound is what says so: the slots alone read as room. */
+    CHECK_EQ(r.m.fill_room_bytes(), (int64_t)0);
+    CHECK(r.m.free_slots(kc) * stride > 0);
+}
+
+/* The other side of the same bound: a class with candidates never reports more room than their
+ * bytes, so a fill that has somewhere to put units is not told it has finished. */
+TEST(fill_room_bytes_never_exceeds_the_units_left_to_promote) {
+    LoanRig r(24);
     CHECK_OK(r.build());
     const size_t kc = (size_t)r.hf.plan.units[(size_t)r.hf.unit_of_expert(0)].slab_class;
     const int64_t stride = r.hf.plan.classes[kc].stride;
-    REQUIRE_EQ((int)r.pooled(), 0);
+    CHECK_EQ((int64_t)r.m.promotable_slots(kc), (int64_t)r.pooled());
     CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
-    /* The slab has slots and the working reserve leaves room in them ... */
-    CHECK(r.m.free_slots(kc) > (int64_t)1);
-    /* ... and the fill reports none of it, because there is no unit to put in it. */
-    CHECK_EQ((int)r.m.promotable_slots(kc), 0);
-    CHECK_EQ(r.m.fill_room_bytes(), (int64_t)0);
-
-    /* A rig whose pool has candidates reads them back, and the room never exceeds their bytes. */
-    LoanRig c(24);
-    CHECK_OK(c.build());
-    const size_t ck = (size_t)c.hf.plan.units[(size_t)c.hf.unit_of_expert(0)].slab_class;
-    const int64_t cstride = c.hf.plan.classes[ck].stride;
-    CHECK_EQ((int64_t)c.m.promotable_slots(ck), (int64_t)c.pooled());
-    CHECK_OK(c.m.set_loan(Mover::kLendKV, Loan::kAll));
-    CHECK(c.m.fill_room_bytes() > 0);
-    CHECK(c.m.fill_room_bytes() <= c.m.promotable_slots(ck) * cstride);
+    CHECK(r.m.fill_room_bytes() > 0);
+    CHECK(r.m.fill_room_bytes() <= r.m.promotable_slots(kc) * stride);
 }
 
 TEST(the_fill_s_room_follows_the_adaptive_reserve_not_the_configured_one) {
