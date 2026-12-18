@@ -205,13 +205,14 @@ at all (`a8c8066d`). `docs/DOCKER.md` says something narrower of the limit: a ca
 pinned memory the cards read, which `RLIMIT_MEMLOCK` does not count. Both are in the tree; only a
 run with the limit raised tells which one holds.
 
-**What is held where.** There are two `mlock2` calls in the engine (`pin_pieces` for this range,
-`pin_pieces_file` for a shared file mapping) and no `mlockall` anywhere, so this one call is the
-only thing protecting the range from reclaim.
+**What is held where.** There are two `mlock2` call sites in the tree: `lock_against_swap` in
+`core/device/aql.cpp`, which `pin_pieces` and `pin_pieces_file` both call, and the n-gram table's
+locked copy in `core/format/table_copy.cpp`. No `mlockall` anywhere. For the host pool, that one
+call is the only thing protecting the range from reclaim.
 
 **The 8 MiB does bite, and it bites at the call.** `do_mlock` charges the whole requested length
 against `RLIMIT_MEMLOCK` before it looks at `MLOCK_ONFAULT`, so it is a budget for the range, not
-for the pages faulted in: measured on this host with a throwaway program (no card), 8 MiB passes
+for the pages faulted in: measured on this host with `bench/mlock2-probe.c` (no card), 8 MiB passes
 with `VmLck: 8192 kB`, 9 MiB and 64 MiB return `ENOMEM` with `VmLck: 0 kB`, and 21.78 GiB fails by
 2700x and locks nothing. The 8 MiB is the *hard* limit of the session (`LimitMEMLOCK=8388608` on
 `user@1000.service`), and a container cannot lift a hard limit: rootless podman's

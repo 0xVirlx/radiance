@@ -66,6 +66,9 @@ Thirteen phases came here from `/tmp/radiance-bench` at 11 MB; gzipping and drop
 profiles left 3.7 MB. One file here is not a phase: `mlock2-probe.c`, the no-card program that
 backs the `RLIMIT_MEMLOCK` claim in [`IMPLEMENTATION.md`](IMPLEMENTATION.md).
 
+The `run-*.sh` scripts are kept as they ran, so they still name `/tmp/radiance-bench/...` paths and
+copy the profile and `.eprof` next to themselves; the snippet above is how a replay works now.
+
 ## The phases
 
 | Phase | When | Question it answered | Where the verdict is |
