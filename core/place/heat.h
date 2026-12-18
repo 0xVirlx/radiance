@@ -90,6 +90,20 @@ struct HeatParams {
      * MTP-d3, well above an occasional expert's credit of one or two. Eviction is free (the
      * container is ground truth), so the cost of an admission mistake is one future re-read. */
     float admit_heat = 8.0f;
+
+    /* Warm start from --expert-profile: seed every expert's heat from its profile share when the
+     * engine binds to the plan, so a fill issued before the first step has run -- the boot window
+     * between start() and the first token -- is ranked by the cross-boot profile instead of by a
+     * zero-heat tie. Off unless a profile was given, so a run without one is unchanged.
+     *
+     * The seed is `share * credit_cap`: the unit observe() credits in, one capped dispatch, not a
+     * converged steady state. An expert a layer routes every step settles near
+     * `credit_per_step / (1 - decay)` -- comfortably above a hot share's seed -- so the profile
+     * decides the boot fill and the first dozen or so dispatches, then decay (half-life ~14
+     * steps) spends its vote and real routing takes over, exactly as the planner's own warm start
+     * does. Absolute heat, so the seeds sit on the same scale as everything observe() later
+     * writes; a scale read off the ranking instead would leave the two incomparable. */
+    bool seed_profile = false;
 };
 
 /* A promotion and its matching demotion. The mover issues two transfers, but they are decided
@@ -201,6 +215,11 @@ public:
      * nothing for the whole run (spec §17). */
     int init(const Plan& plan, const HeatParams& params);
     bool enabled() const { return enabled_; }
+    /* Whether init() seeded the ranking from the profile (HeatParams::seed_profile and at least
+     * one share present). The engine's idle fill reads it: an unseeded heat is no evidence to fill
+     * on, a seeded one is. */
+    bool seeded() const { return seeded_; }
+    int32_t seeded_units() const { return n_seeded_; }
 
     /* ---- input: last step's routing histogram ------------------------------------------------
      *
@@ -287,6 +306,10 @@ public:
 private:
     HeatParams params_;
     bool       enabled_ = false;
+    /* See seeded(): the count is what init() logged, kept for /stats and the boot fill's
+     * decision. */
+    bool       seeded_ = false;
+    int32_t    n_seeded_ = 0;
     int32_t    n_layer_ = 0;
     HeatCounters stats_;
 

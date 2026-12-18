@@ -305,6 +305,7 @@ struct EngineMemoryTestAccess {
         return false;
     }
     static void detach_mover(Engine& e) { (void)e.ranks_[0]->mover.detach_compute(); }
+    static void arena_set_heat_seeded(Engine& e, bool seeded) { e.heat_seeded_ = seeded; }
 };
 }
 using rad::Engine;
@@ -666,6 +667,33 @@ TEST(arena_tick_while_idle_lowers_floor_and_fills_without_kv_lending) {
     for (int i = 1; i <= 500 && Access::any_expert_busy(e); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         Access::arena_tick(e, t0 + 2100000000ull + (uint64_t)i * 100000000ull, /*idle=*/true);
+    }
+    CHECK(!Access::any_expert_busy(e));
+    CHECK(Access::resident_experts(e) > initial_resident);
+
+    Access::detach_mover(e);
+}
+
+/* A ranking seeded from --expert-profile is evidence, so the same idle tick that refuses a cold
+ * fill before the first step must lend the arena and fill it once the heat engine is seeded: the
+ * boot window is what the first request then inherits. */
+TEST(arena_tick_fills_before_the_first_step_when_the_ranking_is_seeded) {
+    Engine e(rad::Config{});
+    std::vector<char> arena_buf;
+    int64_t max_loan = 0;
+    REQUIRE_EQ(Access::setup_arena_idle_mover(e, &arena_buf, &max_loan), RAD_OK);
+    const int32_t initial_resident = Access::resident_experts(e);
+    const uint64_t t0 = 1000000000ull;
+
+    Access::arena_set_heat_seeded(e, /*seeded=*/true);
+    Access::arena_set_state(e, 0, 0, 0);
+    Access::arena_tick(e, t0 + 5000000000ull, /*idle=*/true);
+    CHECK_EQ(Access::arena_loan(e), max_loan);
+    CHECK(Access::arena_flex_used(e) > 0);
+
+    for (int i = 1; i <= 500 && Access::any_expert_busy(e); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Access::arena_tick(e, t0 + 5000000000ull + (uint64_t)i * 100000000ull, /*idle=*/true);
     }
     CHECK(!Access::any_expert_busy(e));
     CHECK(Access::resident_experts(e) > initial_resident);

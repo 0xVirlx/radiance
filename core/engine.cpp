@@ -3595,8 +3595,13 @@ int Engine::arena_level(int64_t rows) const { return arena_level_for(arena_rows_
  * does not leave the arena unlent and push the fill burst onto the next request's decode. */
 void Engine::arena_tick(uint64_t now_ns, bool idle) {
     if (arena_rows_.size() <= 1 || ranks_.empty()) return;
-    /* Do not fill the arena with unranked cold experts before the first step has run. */
-    if (idle && arena_floor_ns_ == 0) return;
+    /* Do not fill the arena with unranked cold experts before the first step has run. A ranking
+     * seeded from --expert-profile is not cold: the fill is then ordered by the cross-boot profile
+     * (HeatEngine::init), so the boot window -- model load and warmup, before the first token --
+     * stops being dead time and the first request finds the slab warm instead of paying the whole
+     * burst in its TTFT. Scarcely, the same slots starve the prefill stager while they hold
+     * promoted experts, which is what the phase measures (docs/IMPLEMENTATION.md). */
+    if (idle && arena_floor_ns_ == 0 && !heat_seeded_) return;
     const int64_t target = idle ? 0 : arena_last_;
     if (target < arena_floor_ && now_ns >= arena_floor_ns_ &&
         now_ns - arena_floor_ns_ > 2000000000ull) {

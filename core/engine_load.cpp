@@ -1758,8 +1758,16 @@ int Engine::load_weights() {
                  humanb(r->pools.weights().used() + r->pools.weights().avail()).c_str());
 
         /* The heat engine, bound to the same plan. On a static plan (all_vram, --deterministic) it
-         * returns RAD_OK with `enabled() == false`. */
-        RAD_TRY(r->heat.init(r->plan, HeatParams{}));
+         * returns RAD_OK with `enabled() == false`.
+         *
+         * A warm start only when a profile was given: without one the plan's shares are the
+         * container's prefill-heavy profile, and seeding from that would change every run that
+         * merely has a container profile. With one, the boot window's fill is ranked and idle may
+         * issue it before the first step (arena_tick). */
+        HeatParams hp;
+        hp.seed_profile = !expert_profile_.empty();
+        RAD_TRY(r->heat.init(r->plan, hp));
+        if (r->heat.seeded()) heat_seeded_ = true;
 
         /* Every destination must lie inside the weights pool. A copy past its end targets memory
          * the process does not own, which on this driver does not fault: the copy never completes

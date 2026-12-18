@@ -17,6 +17,8 @@ constexpr int32_t kBlock = 64;
 int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     params_ = params;
     stats_ = HeatCounters{};
+    seeded_ = false;
+    n_seeded_ = 0;
 
     const size_t n = plan.units.size();
     tier_.assign(n, Tier::VRAM);
@@ -166,6 +168,32 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         return RAD_OK;
     }
     enabled_ = true;
+    /* Warm start (heat.h: HeatParams::seed_profile). Every expert's heat is its profile share in
+     * observe()'s own unit, so Mover::fill -- whose sort is by heat, ties broken by the resident
+     * count -- promotes the profile's hot experts first, and so does every later idle fill while
+     * the seed survives the decay. The ends (end_*) stay invalid, which step() rebuilds from the
+     * seeded positions on its first read. */
+    if (params_.seed_profile) {
+        float hottest = 0.0f;
+        for (size_t u = 0; u < n; ++u) {
+            const MoveUnit& mu = plan.units[u];
+            if (mu.expert < 0 || !(mu.profile_share > 0.0f)) continue;
+            const int32_t p = pos_[u];
+            if (p < 0) continue;
+            const float h = mu.profile_share * params_.credit_cap;
+            heat_[(size_t)p] = h;
+            hottest = std::max(hottest, h);
+            ++n_seeded_;
+        }
+        seeded_ = n_seeded_ > 0;
+        if (seeded_)
+            RAD_INFO("heat engine: warm start from the profile: %d experts seeded, hottest heat "
+                     "%.1f",
+                     (int)n_seeded_, (double)hottest);
+        else
+            RAD_WARN("heat engine: --expert-profile gave no share this plan holds; the ranking "
+                     "starts cold, as without a profile");
+    }
     RAD_INFO("heat engine: %lld movable units, %d move%s a step, "
              "decay %.3f hysteresis %.2f min-gain %.2f layer-floor %.2f credit cap %.0f admit-heat %.1f",
              (long long)movable, params_.moves_per_step,

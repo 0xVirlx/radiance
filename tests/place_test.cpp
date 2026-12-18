@@ -784,6 +784,49 @@ TEST(heat_respects_the_move_budget) {
         }
 }
 
+TEST(heat_warms_up_from_the_expert_profile_when_asked) {
+    /* --expert-profile is the one piece of routing evidence a run has before its first step.
+     * Seeding the ranking from it is what makes a fill in the boot window ranked rather than a
+     * tie between zero-heat experts (HeatParams::seed_profile). */
+    HeatFixture hf;
+    for (MoveUnit& mu : hf.plan.units)
+        if (mu.expert >= 0) mu.profile_share = (mu.expert >= 6) ? 0.125f : 0.0f;
+
+    HeatParams hp;
+    hp.credit_cap = 512.0f;
+    hp.seed_profile = true;
+    HeatEngine h;
+    CHECK_OK(h.init(hf.plan, hp));
+    CHECK(h.seeded());
+    CHECK_EQ((int)h.seeded_units(), 2);
+
+    /* The seed is the share in observe()'s unit: one capped dispatch's credit. */
+    const int32_t hot = hf.unit_of_expert(7), warm = hf.unit_of_expert(6);
+    const int32_t cold = hf.unit_of_expert(5);
+    CHECK(std::fabs(h.heat(hot) - 0.125f * hp.credit_cap) < 1e-3f);
+    CHECK(h.heat(hot) == h.heat(warm));
+    CHECK_EQ(h.heat(cold), 0.0f);
+
+    /* A fill (Mover::fill) sorts by heat, so the seeded expert is what an idle fill promotes
+     * before the first step. Expert 7 sits in the pool here. */
+    CHECK(h.tier(hot) == Tier::HostPinned);
+
+    /* The seed decays like any other heat, and real routing outweighs it within a few dispatches:
+     * after one dispatch crediting the cold expert with 200 selections it leads. */
+    const int32_t ids[1] = {5};
+    const int32_t counts[1] = {200};
+    h.observe_ids(0, ids, counts, 1);
+    CHECK(h.heat(cold) > h.heat(hot));
+
+    /* Without the flag the ranking starts cold and nothing is seeded, which is every run without
+     * --expert-profile. */
+    HeatEngine off;
+    CHECK_OK(off.init(hf.plan, HeatParams{}));
+    CHECK(!off.seeded());
+    CHECK_EQ((int)off.seeded_units(), 0);
+    CHECK_EQ(off.heat(hot), 0.0f);
+}
+
 namespace {
 
 /* A xorshift32 draw below n. */
