@@ -142,3 +142,45 @@ and name the cost when there is one. `libr4d/r4d_rows.cpp` is the model.
 
 **Naming.** `rad_` prefix on everything with external linkage. Files are named for what they
 provide. `snake_case` for functions and variables, `PascalCase` for types.
+
+## The activation arena's loan, and what idle pays
+
+The arena is sized at declare for the largest step the plan allows. The rows a step does not need
+are lent to the expert slab (`Mover::kLendArena`) and every lent slot is filled as it is lent, so
+the loan's size is what a step's own H2D pays for. `Engine::arena_step` sets the loan from the
+step's rows; the floor (`arena_floor_`) is the largest step lately seen and only falls after two
+seconds with no step that large, because a prefill is chunks with decode steps between and lending
+after every chunk would refill and recall the slab each time.
+
+The floor used to be lowered only inside a step, so a request that finished within the two-second
+hold (a large prefill with few decode steps, or with none at all, as `max_tokens: 1` does) left the
+arena unlent with its fill still owed, and the next small request paid the whole burst on its first
+step, in its TTFT. `arena_tick(now, /*idle=*/true)` runs in the idle step loop: once the hold has
+expired it drops the floor to 0 and drives each rank's `Mover::idle_tick` (when the loan grew, and
+at a 100 ms cadence when KV lending is off), so the bytes cross the link while nothing waits. F11,
+Qwen4-35B-A3B IQ4R-V4 at 16 GB: the short request after a three-second idle goes from 779 to 71 MiB
+of H2D and 128.6 to 114.8 ms of TTFT; after a `max_tokens: 1` prefill, 759 to 36 MiB and 118.9 to
+92.0 ms. The work moves, it is not removed: over a whole run the total H2D stays in the same band
+(41.7-45.6 GiB base, 42.7-46.8 GiB with the change). The control cell is where the change should do
+nothing, and it does nothing: 94.6 to 100.2 and 99.7 to 114.0 ms, inside the 77.7 to 123.6 ms
+spread that cell shows between runs on this rig, with the same per-request H2D in both arms
+(858-882 MiB on the first request after the warmups, 44-64 on the second).
+
+**What the guard is for.** What idle pays in addition is filling without evidence. The heat engine
+ranks experts from the routing of steps that have run, and before the first step it has none, so a
+fill in that window promotes unranked experts; those promotions take slab slots the prefill stager
+wants, and the stager counts them (`starved of a slab slot`, `radiance:...starved_slab`). Hence
+`if (idle && arena_floor_ns_ == 0) return;`. `arena_step` stamps `arena_floor_ns_` on the first
+step (any step's rows are at least the initial floor of 0) and `arena_tick` restamps it when it
+lowers the floor, so the guard returns only while no step has run at all: the window between
+`start()` and the first token of the first request. It is a proxy for "no routing evidence yet",
+not a proof of it, and it says nothing about a short step that follows a long one, which is what
+the two-second hold is for.
+
+The cost of that window is not measured in isolation here. The first build of this change did not
+have the guard: it starved 344 and 272 slab slots (against 121 and 115 with it, and 64-137 for the
+base image) and paid 1064 and 1070 MiB on `ctrl.B`, the first measured request (866 and 867 with
+the guard, 858 and 882 base). But that build differs from the guarded one in more than the guard,
+and `ctrl.B` follows two warmup requests, so those numbers bound the effect rather than measure
+it. What the base image shows is that the burst is paid by the request when nothing else pays it,
+and the stager's counter is the observable to watch when the guard is changed.
