@@ -49,7 +49,9 @@ server's own banner in every seed log says "2930 slab slots (32 shadow, up to 16
 out of a loan as swaps ask for them)"; the same log says "64 moves a step"; and
 `MoverConfig::turnover_adaptive` starts the kept-free count at `turnover_floor`, 32 slots, because
 before the first dispatch `swap_demand` has been asked for nothing. 32 + 32 = 64 free slots, and one
-decode step spends them.
+decode step spends them. The floor arm's own `/stats` at ready show it applied: `flex_cap_mib`
+709.31 with `flex_mib` 563.81, i.e. 96 free lent slots, plus the 32 shadow slots that are free in
+every arm, is the 128 the engine sets.
 
 A promotion's slot comes back only when the slot the same swap demoted finishes its quarantine,
 two to three dispatches later (an event recorded behind the publish on the compute stream), so the
