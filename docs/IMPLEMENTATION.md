@@ -346,6 +346,51 @@ counter measures: bound a step's proposals by the slab's free slots, or drain be
 step that recalls proposes nothing it cannot place. Both change the prefill's swap policy, which F17
 was told not to touch; the phase stops here and the decision is open.
 
+### What `main` carries, and what it does not
+
+F18 put the two measured phases on `main` and left the rest on their branches, so that a reader of
+this document can tell which of the verdicts above is a shipped behaviour.
+
+**Delivered, fast-forward, no history rewritten** (`main` `8bc963de` -> `698898ed`, the code tip;
+the commit that carries this paragraph rides on top of it): F15's engine --
+the ranking seeded from `--expert-profile` (`HeatParams::seed_profile`, `HeatEngine::seeded()`) and
+the idle fill unlocked before the first step when every dynamic rank that can move a unit is seeded
+(`Engine::heat_seeded_`, read by `arena_tick`) -- and F16's floor (`MoverConfig::fill_floor` set to
+two dispatches at the full move budget, its half bound over `Mover::fillable_slots`, and
+`Mover::fill_room_bytes` in the fleet's growth gate), with their tests. `bench/f17-floor-yields/`
+lands too, as the record of a negative: it carries no engine change and does not deliver the lever.
+The figures are the ones the phases' own `SUMMARY.txt` files carry, quoted and not recomputed here;
+whole-process starvations 92 [84-97] -> 56 [54-57], the first request's 64 -> 0 in four of four
+boots, the fill 656 -> 559 MiB [555-563], and the mid-run 1320-token prefill's 56 [55-62] as the
+cost the phase accepted.
+
+**Not delivered, and still reachable on its branch:** `f17-lever` (`2bdd4f04`), the measured
+negative -- `MoverConfig::fill_floor_yields` drops the floor when the arena recalls its loan, and
+the prefill reads 60 [55-60] against F16's 56 [54-57] -- and `f16-floor-sweep` (`0cab3ea1`), the
+image that reads the floor from `RADIANCE_F16_FLOOR` and on which the floor was chosen. Neither is
+merged, neither is deleted: reviving the lever does not mean re-deriving it.
+
+**What F18's review changed, and why the measurement still stands.** `HeatEngine::seeded()` held to
+every share written, and it is what unlocks the boot fill (`Engine::heat_seeded_`).
+`--expert-pin-top` marks the profile's own hottest experts `movable = false` (`planner.cpp`), and an
+expert resident from the start is no promotion candidate either, so a profile that named only those
+unlocked the boot fill with every candidate `Mover::fill` sorts still at zero -- exactly the blind
+fill the guard before the first step exists to stop. `seeded()` now holds to the seeds that are
+movable and in the pinned pool (`seeded_fillable_units()`), while every share is still written into
+the ranking, so the fill's order, the other readers of a heat and every figure above stand: the
+measured boots seeded 9114 experts into a plan whose fill promotes out of the lent slab
+(`seed-b1a-server.log.gz`'s warm-start line), which leaves the fillable count non-zero in every
+boot of the two archives, and the guard's answer unchanged.
+
+**What the next phase inherits as an open decision.** The only lever the measurements left is the
+prefill's own swap policy -- bound a step's proposals by the slab's free slots, or drain before
+proposing -- and F17 recorded the two things that would have to come first: the arena's recall runs
+before that step's swaps are proposed (`arena_step`, `engine.cpp:3550`), so a drain-before-proposing
+has to sit on the recall's side of the step; and a floor that yields invites the fleet, through
+`fill_room_bytes` in `Engine::xflex_tick`, into VRAM the boot window was holding -- a path no boot
+of either phase lent on. Neither is a defect to fix on the way to something else; both are choices
+for whoever takes the prefill.
+
 
 ## The pinned host pool, RLIMIT_MEMLOCK, and the one stall nobody measured
 

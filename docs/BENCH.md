@@ -109,6 +109,15 @@ Times are the host's local clock (CET), as the mtimes of the files each phase wr
 | `f16-stager-floor` | 12-18 04:35 | Can the boot fill keep its value without the first request's 64 starved promotions? Three images (F11's base, F15, and F15 whose fill stops at a free-slot floor), 12 boots in blocks of `base seed floor floor seed base`, plus a five-boot sweep of the floor's value on a fourth image | `SUMMARY.txt`, `analyze-f16.py`, `sweep-floor.sh`; verdict in `IMPLEMENTATION.md`; in this loan the fill and the burst's room are the same slots, and no sampled setting got both (the sweep's nearest: 611 MiB with 32 starved, 564 MiB with 0) |
 | `f17-floor-yields` | 12-18 06:32 | Does the boot fill's floor give the mid-run 1320-token prefill back its 32 starvations if it yields when the activation arena recalls its loan? Four images (F11's base, F15, F16, and F16 with the floor spent on the recall), 16 boots in blocks of `base seed floor yield yield floor seed base` | `SUMMARY.txt`, `analyze-f17.py`; verdict in `IMPLEMENTATION.md`; the lever moves nothing -- the prefill reads 60 [55-60] against F16's 56 [54-57] -- and is not delivered: the arena takes the loan (and the floor's room, which lives in it) back at the very step that starves, and what starves there is the step's demand, not a room |
 
+**What of the above is on `main`.** F18 merged the `f15-boot-fill` and `f16-stager-floor` engines
+with those two phases' records, and `f17-floor-yields`' record without its lever: `main`
+`8bc963de` -> `698898ed` for the engine (the commit that writes this down rides on top), fast
+forward, no history rewritten. `f16-floor-sweep` (`0cab3ea1`, the
+`RADIANCE_F16_FLOOR` image the floor was chosen on) and `f17-lever` (`2bdd4f04`, the measured
+negative) are not merged and stay on their branches. F18 ran no boots, so the table gains no row;
+what it changed in the engine is the review's seeding criterion, written up in `IMPLEMENTATION.md`
+with the reason the archived figures still stand.
+
 ## Writing a new phase
 
 1. `mkdir bench/<phase>` **before** the first run, and put the script and the config there. Edit the
