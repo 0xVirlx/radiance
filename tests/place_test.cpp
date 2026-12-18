@@ -2463,11 +2463,10 @@ TEST(a_fill_floor_larger_than_the_class_still_fills_half_of_it) {
     for (int k = 0; k < 4; ++k) CHECK_OK(r.dispatch());
     /* Half of what the class covers stays free and the other half holds residents: without the
      * bound the fill would issue nothing at all and the class would stay empty. */
-    const int64_t free_ = r.m.free_slots(kc);
+    const int64_t covered = r.m.covered_slots(kc);
+    CHECK(covered > slots);                       /* its fixed slots and its lent ones */
     CHECK(r.m.flex_used_bytes() > 0);
-    CHECK(free_ > r.m.turnover_slots());
-    CHECK(free_ >= slots / 2);
-    CHECK(r.m.fill_floor_bytes() > 0);
+    CHECK_EQ(r.m.free_slots(kc), covered / 2);
 }
 
 /* And it is not added to the turnover reserve: once the swaps asked for make that reserve larger

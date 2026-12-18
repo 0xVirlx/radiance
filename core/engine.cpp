@@ -801,11 +801,11 @@ void Engine::xflex_tick(bool busy) {
     const Mover& m0 = ranks_[0]->mover;
     const int64_t g = std::max<int64_t>(VMem::granularity(), 1);
     const int64_t step = std::min<int64_t>(((int64_t)1 << 30) / g * g, limit - usable);
-    /* Still filling: what the loans offer and no unit holds, past the slots kept free for swaps --
-     * the turnover reserve, or the fill's floor where that is larger (the fill leaves the floor
-     * free by design, and counting it as unconsumed room would hold growth off for good). */
-    const int64_t kept = std::max(m0.turnover_bytes(), m0.fill_floor_bytes());
-    if (usable == cur && m0.flex_offered_bytes() - m0.flex_used_bytes() > kept + step / 2) return;
+    /* Still filling: the slots the fill would still take, past the working reserve, the turnover
+     * slots and the fill's own floor (Mover::fill_room_bytes). Half a growth step of them means the
+     * fill is not done and the room belongs to experts, not to a bigger loan. Counted per class,
+     * because a class's floor and another's turnover do not add up to one reserve. */
+    if (usable == cur && m0.fill_room_bytes() > step / 2) return;
     struct RankMemory final : ExpertMemoryOps {
         std::vector<std::unique_ptr<Rank>>& ranks;
         explicit RankMemory(std::vector<std::unique_ptr<Rank>>& r) : ranks(r) {}

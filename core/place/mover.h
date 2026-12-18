@@ -103,6 +103,13 @@ public:
         for (const Seg& g : segs_) n += g.live - g.lo;
         return n;
     }
+    /* How many slots a lender covers, over every segment: what may be handed out, held or not.
+     * Distinct from size(), which counts a shrunk segment's stranded slots too. */
+    int64_t covered() const {
+        int64_t n = 0;
+        for (const Seg& g : segs_) n += g.target - g.lo;
+        return n;
+    }
     int64_t capacity() const { return n_; }
     int64_t stride() const { return stride_; }
     int64_t n_free() const { return n_usable_; }
@@ -616,24 +623,30 @@ public:
         for (const ClassPools& cp : pools_) n += cp.n_turn;
         return n;
     }
-    /* Their bytes. */
-    int64_t turnover_bytes() const {
-        int64_t n = 0;
-        for (const ClassPools& cp : pools_) n += cp.n_turn * cp.stride;
-        return n;
-    }
     /* Free slots in a class's slab, over every segment: what the fill has left and a swap can land
      * in now -- the working reserve, the turnover slots and MoverConfig::fill_floor. Rank thread
      * only: it reads the slot pools, which only that thread may walk. */
     int64_t free_slots(size_t klass) const {
         return klass < pools_.size() ? pools_[klass].slab.n_free() : 0;
     }
-    /* The bytes MoverConfig::fill_floor keeps free, as the fill leaves them. A decision that asks
-     * whether a loan is still filling has to count them, or the floor's slots read as unconsumed
-     * room. */
-    int64_t fill_floor_bytes() const {
+    /* Slots a class's slab covers: what the fill could ever fill, free or held. Rank thread only,
+     * like free_slots(). */
+    int64_t covered_slots(size_t klass) const {
+        return klass < pools_.size() ? pools_[klass].slab.covered() : 0;
+    }
+    /* The bytes the fill would still take, over the classes that lend: the free slots past the
+     * working reserve, the turnover slots and the class's fill floor, in the same expression
+     * balance() fills by. A decision that asks whether a loan is still filling counts these; the
+     * floors and reserves of different classes are not interchangeable, so the sum is of each
+     * class's own room and not of two global totals. */
+    int64_t fill_room_bytes() const {
         int64_t n = 0;
-        for (const ClassPools& cp : pools_) n += fill_floor_slots(cp) * cp.stride;
+        for (const ClassPools& cp : pools_) {
+            if (cp.flex_ptr.empty()) continue;
+            const int64_t room = std::min(cp.slab.n_free() - cp.n_work - cp.turn_now,
+                                          cp.slab.n_free() - fill_floor_slots(cp));
+            if (room > 0) n += room * cp.stride;
+        }
         return n;
     }
     /* The loan that covers every slot carved from this lender; more would sit empty. Zero when
@@ -644,11 +657,11 @@ public:
      * engine never proposes, since its decisions need a victim. Every free slot past the turnover
      * slots is filled in one call, hottest units first, since an empty slot wastes VRAM every
      * step. The turnover slots stay free for the engine's swaps; filled, they would cap the move
-     * rate at the shadow slots. The fill also stops where MoverConfig::fill_floor of them are
-     * free, when that is above the turnover reserve: the fill is what a request's first steps
-     * spend, and a floor the fill respects is room they would otherwise have to wait a quarantine
-     * for. When fewer than the working plus turnover slots are free, the coldest lent units are
-     * dropped (an address change, never a copy). */
+     * rate at the shadow slots. The fill also stops where `max(n_work + turn_now,
+     * MoverConfig::fill_floor)` of them are free (each class's floor bounded by half the slots it
+     * covers): the fill is what a request's first steps spend, and a floor the fill respects is room
+     * they would otherwise have to wait a quarantine for. When fewer than the working plus turnover
+     * slots are free, the coldest lent units are dropped (an address change, never a copy). */
     int balance(HeatEngine* heat);
 
     /* retire() then balance() for an idle rank, so a loan made while idle is filled before the
@@ -1056,12 +1069,11 @@ private:
     int  promote_to(int32_t unit, int64_t slot);
     /* Promote the hottest pooled units of one class into up to `room` free slots. */
     int  fill(size_t klass, int64_t room, HeatEngine* heat);
-    /* MoverConfig::fill_floor for one class, bounded by half its covered slots: a class smaller
-     * than twice the floor would otherwise never fill, and a class with no resident expert holds
-     * nothing for a swap to demote -- so half is the most the fill may leave there. */
+    /* MoverConfig::fill_floor for one class, bounded by half the slots it covers: a floor at or
+     * past the class's own size would leave the fill nothing to take, and a class with no resident
+     * expert holds nothing for a swap to demote -- so half is the most the fill may leave there. */
     int64_t fill_floor_slots(const ClassPools& cp) const {
-        const int64_t covered = cp.slab.n_free() + cp.slab.held();
-        return std::min<int64_t>(std::max(cfg_.fill_floor, 0), covered / 2);
+        return std::min<int64_t>(std::max(cfg_.fill_floor, 0), cp.slab.covered() / 2);
     }
     void count_flex();
 };
