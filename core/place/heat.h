@@ -225,9 +225,17 @@ public:
      * nothing for the whole run (spec §17). */
     int init(const Plan& plan, const HeatParams& params);
     bool enabled() const { return enabled_; }
-    /* Whether init() seeded the ranking from the profile (HeatParams::seed_profile and at least
-     * one share present). The engine's idle fill reads it: an unseeded heat is no evidence to fill
-     * on, a seeded one is. */
+    /* Whether init() seeded the ranking from the profile (HeatParams::seed_profile and at least one
+     * share present). The engine's idle fill reads it: an unseeded heat is no evidence to fill on, a
+     * seeded one is.
+     *
+     * It certifies the fill's *order*, and only at its head: every promotion the fill sorts is
+     * ranked by a seed above every unseeded candidate (a seed is positive, an unseeded heat zero),
+     * so the profile's experts are taken first. It does not certify that every candidate has a
+     * share -- a sparse profile leaves its own tail on ties, which is what such a profile says about
+     * those experts -- and it says nothing about a class the profile never names: that class fills
+     * on ties after the seeded ones. What bounds that cost is MoverConfig::fill_floor, which leaves a
+     * request's first burst its slots whatever the ranking says (F16), not this flag. */
     bool seeded() const { return seeded_; }
     /* Every unit init() wrote a share into, whether or not a fill can act on it. */
     int32_t seeded_units() const { return n_seeded_; }

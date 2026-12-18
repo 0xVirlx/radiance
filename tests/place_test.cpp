@@ -2652,20 +2652,49 @@ TEST(fill_room_bytes_is_the_fill_s_room_and_not_the_loans_headroom) {
 
     CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
     /* Before any fill: the free slots past the reserve and the floor, in the class's stride. */
-    CHECK(r.m.fill_room_bytes() > 0);
-    CHECK_EQ(r.m.fill_room_bytes() % stride, (int64_t)0);
+    const int64_t free0 = r.m.free_slots(kc);
+    const int64_t room0 = r.m.fill_room_bytes();
+    CHECK(room0 > 0);
+    CHECK_EQ(room0 % stride, (int64_t)0);
 
     for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
         CHECK_OK(r.dispatch());
     for (int k = 0; k < 4; ++k) CHECK_OK(r.dispatch());
 
-    /* Settled at the floor: four free slots -- one working and two turnover, so the fill has no
-     * room left -- and the reserve those slots make is not room: `turnover_bytes()` summed it, and
-     * a growth gate that counted it could never grow past it. */
+    /* Settled at the floor: four free slots -- the working reserve and the turnover slots, with the
+     * floor's own in them, so the fill has no room left. */
     CHECK_EQ(r.m.free_slots(kc), (int64_t)4);
     CHECK_EQ(r.m.turnover_now(), (int64_t)2);
-    CHECK_EQ(r.m.turnover_now() * stride, (int64_t)2 * stride);
     CHECK_EQ(r.m.fill_room_bytes(), (int64_t)0);
+    /* And what it reported before the fill is exactly what the fill went on to take, in the class's
+     * stride: the figure is balance()'s own expression, not an estimate beside it. */
+    CHECK_EQ(room0 + r.m.fill_room_bytes(), (free0 - r.m.free_slots(kc)) * stride);
+}
+
+/* The fill's room follows the *adaptive* reserve, and the growth gate's other figure subtracts the
+ * *configured* one: with the adaptive turnover at its floor the two disagree, and the fill's own
+ * figure counts slots the accounting before the floor did not. Engine::xflex_tick therefore gates a
+ * growth on the smaller of the two (`std::min` in the code), so a low or bounded reserve cannot defer
+ * a growth the older accounting made. */
+TEST(the_fill_s_room_follows_the_adaptive_reserve_not_the_configured_one) {
+    LoanRig r(24);
+    r.turnover = 4;
+    r.adaptive = true;
+    r.floor = 1;                     /* the reserve settles one slot above the working ones */
+    CHECK_OK(r.build());
+    const size_t kc = (size_t)r.hf.plan.units[(size_t)r.hf.unit_of_expert(0)].slab_class;
+    const int64_t stride = r.hf.plan.classes[kc].stride;
+
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
+        CHECK_OK(r.dispatch());
+    for (int k = 0; k < 8; ++k) CHECK_OK(r.dispatch());
+
+    CHECK_EQ(r.m.turnover_now(), (int64_t)1);                     /* the floor, not the configured 4 */
+    CHECK_EQ(r.m.configured_turnover_bytes(), (int64_t)4 * stride);
+    CHECK_EQ(r.m.free_slots(kc), (int64_t)2);   /* the working slots and the one turnover slot */
+    CHECK_EQ(r.m.fill_room_bytes(), (int64_t)0);                  /* the fill is done here ... */
+    CHECK_EQ(r.m.turnover_now() * stride, (int64_t)1 * stride);   /* ... and the reserve is not room */
 }
 
 namespace {

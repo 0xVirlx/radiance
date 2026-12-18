@@ -801,11 +801,18 @@ void Engine::xflex_tick(bool busy) {
     const Mover& m0 = ranks_[0]->mover;
     const int64_t g = std::max<int64_t>(VMem::granularity(), 1);
     const int64_t step = std::min<int64_t>(((int64_t)1 << 30) / g * g, limit - usable);
-    /* Still filling: the slots the fill would still take, past the working reserve, the turnover
-     * slots and the fill's own floor (Mover::fill_room_bytes). Half a growth step of them means the
-     * fill is not done and the room belongs to experts, not to a bigger loan. Counted per class,
-     * because a class's floor and another's turnover do not add up to one reserve. */
-    if (usable == cur && m0.fill_room_bytes() > step / 2) return;
+    /* Still filling: the room the fill would still take, past the working reserve, the turnover
+     * slots and the class's floor (Mover::fill_room_bytes), and never more than the loan's unheld
+     * room past the *configured* turnover, which is the figure this gate read before the fill had a
+     * floor. Half a growth step of either means the fill is not done and the room belongs to
+     * experts, not to a bigger loan. The smaller of the two is taken because the fill's own figure
+     * overstates what can be taken -- a pool smaller than the slab leaves slots free with nothing to
+     * fill them, and the adaptive reserve subtracts less than the configured one -- and a floor that
+     * deferred a growth the older accounting made would be a stall, not a fill. */
+    const int64_t room = std::min<int64_t>(
+        m0.fill_room_bytes(),
+        m0.flex_offered_bytes() - m0.flex_used_bytes() - m0.configured_turnover_bytes());
+    if (usable == cur && room > step / 2) return;
     struct RankMemory final : ExpertMemoryOps {
         std::vector<std::unique_ptr<Rank>>& ranks;
         explicit RankMemory(std::vector<std::unique_ptr<Rank>>& r) : ranks(r) {}

@@ -649,11 +649,12 @@ public:
      * class's own room and not of two global totals.
      *
      * It is an upper bound on what a fill would take (fill() also needs a lent slot and a pooled
-     * candidate, neither of which this counts) and a lower bound on the loan's unused offering
-     * (`flex_offered_bytes() - flex_used_bytes()` >= it, since the floor and the working reserve
-     * are in the loan and the loan's unheld slots are free). Engine::xflex_tick gates one growth
-     * step on it, so erring high can only delay a growth the fill still wants, never force one.
-     * Same callers as free_slots(). */
+     * candidate, neither of which this counts), and it can sit above the loan's own unheld room past
+     * the configured turnover (`configured_turnover_bytes` when the adaptive reserve is at its
+     * floor): a pool smaller than the slab leaves slots free with nothing to fill them, and the
+     * adaptive reserve subtracts less than the configured one. Engine::xflex_tick therefore gates
+     * growth on the smaller of the two figures, so a floor or a low reserve cannot defer a growth
+     * the accounting before the floor made. Same callers as free_slots(). */
     int64_t fill_room_bytes() const {
         int64_t n = 0;
         for (const ClassPools& cp : pools_) {
@@ -662,6 +663,14 @@ public:
                                           cp.slab.n_free() - fill_floor_slots(cp));
             if (room > 0) n += room * cp.stride;
         }
+        return n;
+    }
+    /* The configured turnover slots in bytes, over every class: what Engine::xflex_tick subtracted
+     * from the loan's unheld room before the fill had a floor, kept as the bound on the fill's own
+     * figure. `turnover_slots()` is the same count; this one is in the bytes the gate compares. */
+    int64_t configured_turnover_bytes() const {
+        int64_t n = 0;
+        for (const ClassPools& cp : pools_) n += cp.n_turn * cp.stride;
         return n;
     }
     /* The loan that covers every slot carved from this lender; more would sit empty. Zero when
