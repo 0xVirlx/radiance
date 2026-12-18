@@ -623,20 +623,22 @@ public:
         for (const ClassPools& cp : pools_) n += cp.n_turn;
         return n;
     }
-    /* Free slots in a class's slab, over every segment: what the fill has left and a swap can land
-     * in now -- the working reserve, the turnover slots and MoverConfig::fill_floor. Rank thread
-     * only: it reads the slot pools, which only that thread may walk. */
+    /* Free slots in a class's slab, over every segment: the working reserve, the turnover slots
+     * and the fill's own room. Not rank-thread-only: the slot pools are walked by Mover::balance on
+     * the rank thread and read by Engine::xflex_tick on the stepper, which runs only after
+     * drain_streams() with every rank parked at its barrier (engine.cpp:2335-2349). Call it from
+     * either, never while a rank thread is walking the pools. */
     int64_t free_slots(size_t klass) const {
         return klass < pools_.size() ? pools_[klass].slab.n_free() : 0;
     }
     /* Slots a class's slab covers: what may be handed out at all, free or held. Not what the fill
      * can take: the staging slots LayerStager owns are covered and never free (fillable_slots).
-     * Rank thread only, like free_slots(). */
+     * Same callers as free_slots(). */
     int64_t covered_slots(size_t klass) const {
         return klass < pools_.size() ? pools_[klass].slab.covered() : 0;
     }
     /* The slots of a class the fill may ever take: covered_slots() less the staging slots, which
-     * are equal when the class reserves none. Rank thread only. */
+     * are equal when the class reserves none. Same callers as free_slots(). */
     int64_t fillable_slots(size_t klass) const {
         return klass < pools_.size() ? fillable_slots(pools_[klass]) : 0;
     }
@@ -644,7 +646,14 @@ public:
      * working reserve, the turnover slots and the class's fill floor, in the same expression
      * balance() fills by. A decision that asks whether a loan is still filling counts these; the
      * floors and reserves of different classes are not interchangeable, so the sum is of each
-     * class's own room and not of two global totals. */
+     * class's own room and not of two global totals.
+     *
+     * It is an upper bound on what a fill would take (fill() also needs a lent slot and a pooled
+     * candidate, neither of which this counts) and a lower bound on the loan's unused offering
+     * (`flex_offered_bytes() - flex_used_bytes()` >= it, since the floor and the working reserve
+     * are in the loan and the loan's unheld slots are free). Engine::xflex_tick gates one growth
+     * step on it, so erring high can only delay a growth the fill still wants, never force one.
+     * Same callers as free_slots(). */
     int64_t fill_room_bytes() const {
         int64_t n = 0;
         for (const ClassPools& cp : pools_) {

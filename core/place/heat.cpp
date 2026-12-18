@@ -19,6 +19,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     stats_ = HeatCounters{};
     seeded_ = false;
     n_seeded_ = 0;
+    n_fill_ = 0;
 
     const size_t n = plan.units.size();
     tier_.assign(n, Tier::VRAM);
@@ -191,15 +192,25 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
             heat_[(size_t)p] = h;
             hottest = std::max(hottest, h);
             ++n_seeded_;
+            /* A fill promotes from the pinned pool and only what it may relocate
+             * (Mover::fill: tier == HostPinned, pool_slot >= 0, movable). A seed anywhere else
+             * is a heat no promotion can spend, so it is not evidence the fill is ranked -- a
+             * profile of nothing but pinned or resident experts would otherwise unlock the boot
+             * fill with every candidate it sorts still at zero. */
+            if (mu.movable && tier_[u] == Tier::HostPinned) ++n_fill_;
         }
         if (refused > 0)
             RAD_WARN("heat engine: %d share(s) in the profile are above 1.0 (a layer's whole "
                      "selection count); not seeded", (int)refused);
-        seeded_ = n_seeded_ > 0;
+        seeded_ = n_fill_ > 0;
         if (seeded_)
-            RAD_INFO("heat engine: warm start from the profile: %d experts seeded, hottest heat "
-                     "%.1f",
-                     (int)n_seeded_, (double)hottest);
+            RAD_INFO("heat engine: warm start from the profile: %d experts seeded, %d of them "
+                     "fillable, hottest heat %.1f",
+                     (int)n_seeded_, (int)n_fill_, (double)hottest);
+        else if (n_seeded_ > 0)
+            RAD_WARN("heat engine: --expert-profile seeded %d expert(s) and none of them is a "
+                     "fill candidate (movable and in the pinned pool); the fill's ranking starts "
+                     "cold, as without a profile", (int)n_seeded_);
         else
             RAD_WARN("heat engine: --expert-profile gave no share this plan holds; the ranking "
                      "starts cold, as without a profile");

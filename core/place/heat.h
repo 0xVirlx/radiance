@@ -96,6 +96,13 @@ struct HeatParams {
      * between start() and the first token -- is ranked by the cross-boot profile instead of by a
      * zero-heat tie. Off unless a profile was given, so a run without one is unchanged.
      *
+     * Seeding is only evidence for a *fill* where the fill has a candidate: a seed on a unit that
+     * is pinned (`--expert-pin-top` sets `movable = false` on the profile's own hottest experts) or
+     * already resident is a heat no promotion can spend, and a ranking whose every seed is such a
+     * unit sorts the fill's candidates on a tie of zeros -- the blind fill the guard before the
+     * first step exists to stop. `seeded()` therefore holds to the seeds that are movable and
+     * pooled (`seeded_fillable_units()`), not to the shares written.
+     *
      * The seed is `share * credit_cap`: the unit observe() credits in, one capped dispatch, not a
      * converged steady state. It is read wherever a heat is read, which is intended -- the fill's
      * order (`Mover::fill`), the hot VRAM cache's admission bar (`admit_hot`), the swap guards and
@@ -222,7 +229,11 @@ public:
      * one share present). The engine's idle fill reads it: an unseeded heat is no evidence to fill
      * on, a seeded one is. */
     bool seeded() const { return seeded_; }
+    /* Every unit init() wrote a share into, whether or not a fill can act on it. */
     int32_t seeded_units() const { return n_seeded_; }
+    /* The subset of those that is a fill candidate *now*: movable and in the pinned pool, which
+     * is what Mover::fill promotes from. This is the count seeded() holds to. */
+    int32_t seeded_fillable_units() const { return n_fill_; }
 
     /* ---- input: last step's routing histogram ------------------------------------------------
      *
@@ -309,10 +320,11 @@ public:
 private:
     HeatParams params_;
     bool       enabled_ = false;
-    /* See seeded(): the count is what init() logged, kept for /stats and the boot fill's
-     * decision. */
+    /* See seeded(): the counts are what init() logged, kept for /stats and the boot fill's
+     * decision. `n_seeded_` is every share written; `n_fill_` the ones Mover::fill can promote. */
     bool       seeded_ = false;
     int32_t    n_seeded_ = 0;
+    int32_t    n_fill_ = 0;
     int32_t    n_layer_ = 0;
     HeatCounters stats_;
 

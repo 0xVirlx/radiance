@@ -841,6 +841,67 @@ TEST(heat_warms_up_from_the_expert_profile_when_asked) {
     CHECK_EQ(off.heat(hot), 0.0f);
 }
 
+TEST(a_profile_the_fill_cannot_act_on_is_not_evidence) {
+    /* HeatEngine::seeded() is the engine's evidence that the boot window's fill is ranked
+     * (Engine::heat_seeded_, arena_tick's guard). A seed on a unit Mover::fill can never promote
+     * is a heat no promotion spends: --expert-pin-top marks the profile's own hottest experts
+     * `movable = false` (planner.cpp), and an expert that starts resident is not a candidate
+     * either. Either one seeds heat and leaves every candidate the fill sorts at zero -- the blind
+     * fill the guard before the first step exists to stop -- so neither may count as seeded. */
+    HeatParams hp;
+    hp.seed_profile = true;
+
+    /* Every share refused as above 1.0: heat written nowhere, nothing to rank a fill with. */
+    HeatFixture refused_hf;
+    for (MoveUnit& mu : refused_hf.plan.units)
+        if (mu.expert >= 0) mu.profile_share = 2.0f;
+    HeatEngine refused;
+    CHECK_OK(refused.init(refused_hf.plan, hp));
+    CHECK(!refused.seeded());
+    CHECK_EQ((int)refused.seeded_units(), 0);
+
+    /* The pinned ones only: the heat is written and sits on units the fill may not move. */
+    HeatFixture pinned_hf;
+    for (MoveUnit& mu : pinned_hf.plan.units) {
+        if (mu.expert < 0) continue;
+        mu.profile_share = mu.expert >= 6 ? 0.125f : 0.0f;
+        if (mu.expert >= 6) mu.movable = false;
+    }
+    HeatEngine pinned;
+    CHECK_OK(pinned.init(pinned_hf.plan, hp));
+    CHECK(pinned.enabled());                        /* experts 4 and 5 still move */
+    CHECK_EQ((int)pinned.seeded_units(), 2);
+    CHECK(pinned.heat(pinned_hf.unit_of_expert(7)) > 0.0f);
+    CHECK_EQ((int)pinned.seeded_fillable_units(), 0);
+    CHECK(!pinned.seeded());
+
+    /* One seed resident from the start: a heat on a unit already in VRAM is not a candidate.
+     * Which experts the fixture keeps resident is its placement's business, so it is read. */
+    HeatFixture res_hf;
+    HeatEngine probe;
+    CHECK_OK(probe.init(res_hf.plan, HeatParams{}));
+    int32_t resident = -1;
+    for (int32_t e = 0; e < 8 && resident < 0; ++e)
+        if (probe.tier(res_hf.unit_of_expert(e)) == Tier::VRAM) resident = e;
+    REQUIRE(resident >= 0);
+    for (MoveUnit& mu : res_hf.plan.units)
+        if (mu.expert >= 0) mu.profile_share = mu.expert == resident ? 0.5f : 0.0f;
+    HeatEngine only_resident;
+    CHECK_OK(only_resident.init(res_hf.plan, hp));
+    CHECK_EQ((int)only_resident.seeded_units(), 1);
+    CHECK_EQ((int)only_resident.seeded_fillable_units(), 0);
+    CHECK(!only_resident.seeded());
+
+    /* And one seed the fill can act on is evidence, wherever the others landed. */
+    for (MoveUnit& mu : res_hf.plan.units)
+        if (mu.expert == 6) mu.profile_share = 0.125f;
+    HeatEngine mixed;
+    CHECK_OK(mixed.init(res_hf.plan, hp));
+    CHECK_EQ((int)mixed.seeded_units(), 2);
+    CHECK_EQ((int)mixed.seeded_fillable_units(), 1);
+    CHECK(mixed.seeded());
+}
+
 namespace {
 
 /* A xorshift32 draw below n. */
@@ -2574,6 +2635,37 @@ TEST(a_fill_floor_under_the_turnover_reserve_leaves_the_fill_alone) {
     CHECK_EQ(free_slots[1], free_slots[0]);
     CHECK_EQ(used[1], used[0]);
     CHECK(free_slots[0] >= (int64_t)2);     /* the turnover slots, whatever the floor says */
+}
+
+/* Mover::fill_room_bytes: what the fill would still take, per lending class, in the expression
+ * balance() fills by. Engine::xflex_tick gates one growth step on it, so what it must not be is the
+ * loan's headroom: the working reserve, the turnover slots and the floor sit inside the loan and are
+ * free, and a gate that counted them as fill room would never let the fleet grow past them. */
+TEST(fill_room_bytes_is_the_fill_s_room_and_not_the_loans_headroom) {
+    LoanRig r(24);
+    r.turnover = 2;
+    r.fill_floor = 4;
+    CHECK_OK(r.build());
+    const size_t kc = (size_t)r.hf.plan.units[(size_t)r.hf.unit_of_expert(0)].slab_class;
+    const int64_t stride = r.hf.plan.classes[kc].stride;
+    CHECK(r.m.flex_capacity() / stride > 4);
+
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    /* Before any fill: the free slots past the reserve and the floor, in the class's stride. */
+    CHECK(r.m.fill_room_bytes() > 0);
+    CHECK_EQ(r.m.fill_room_bytes() % stride, (int64_t)0);
+
+    for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
+        CHECK_OK(r.dispatch());
+    for (int k = 0; k < 4; ++k) CHECK_OK(r.dispatch());
+
+    /* Settled at the floor: four free slots -- one working and two turnover, so the fill has no
+     * room left -- and the reserve those slots make is not room: `turnover_bytes()` summed it, and
+     * a growth gate that counted it could never grow past it. */
+    CHECK_EQ(r.m.free_slots(kc), (int64_t)4);
+    CHECK_EQ(r.m.turnover_now(), (int64_t)2);
+    CHECK_EQ(r.m.turnover_now() * stride, (int64_t)2 * stride);
+    CHECK_EQ(r.m.fill_room_bytes(), (int64_t)0);
 }
 
 namespace {
