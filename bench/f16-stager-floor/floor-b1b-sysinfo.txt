@@ -1,0 +1,8 @@
+W device: the pinned range 0x7f849e000000 (21.78 GiB) could not be locked against swap (mlock2: Cannot allocate memory), RLIMIT_MEMLOCK is 8.00 MiB; pinned ranges past the limit stay swappable, and this is not repeated for them. Docker: --ulimit memlock=-1; systemd: LimitMEMLOCK=infinity
+I heat engine: warm start from the profile: 9114 experts seeded, hottest heat 52.1
+I heat engine: 6693 movable units, 64 moves a step, decay 0.985 hysteresis 1.50 min-gain 2.50 layer-floor 0.50 credit cap 512 admit-heat 8.0
+I activation arena: lends 689.60 MiB while steps are at most 256 tokens, 500.88 MiB while steps are at most 1024 tokens
+I   system    kernel 7.3.6-17-omarchy | unknown | in a podman container | cgroup memory unlimited | memlock 8.00 MiB
+I   note memlock-limited: RLIMIT_MEMLOCK is 8.00 MiB and the n-gram table is read from the container on disk
+I        why: a locked copy of the table in RAM is one of the faster tiers, and the memlock limit is one of the things that keeps --ngram-placement auto off it
+I        fix: Docker: ulimits memlock -1 (--ulimit memlock=-1); systemd: LimitMEMLOCK=infinity

@@ -106,6 +106,7 @@ Times are the host's local clock (CET), as the mtimes of the files each phase wr
 | `f11-arena-idle` | 12-18 00:39 | The activation arena's loan and idle fill, nine runs over two builds and a base image | `SUMMARY.txt`; `base-gate` excluded, see above |
 | `f14-memlock` | 12-18 02:09 | Does the 21.78 GiB host pool the engine could not `mlock2` move to swap across F11's idle cell? Boot B only, no root | `SUMMARY.txt`; verdict in `IMPLEMENTATION.md` |
 | `f15-boot-fill` | 12-18 03:29 | Is the window between `start()` and the first token worth filling with a ranking seeded from `--expert-profile`? Three images (base, seed, and the guard dropped with a cold ranking), 12 boots in blocks of `base seed guard guard seed base` | `SUMMARY.txt`, `analyze-f15.py`; verdict in `IMPLEMENTATION.md`; `pre-review/` is the same suite on the pre-review builds, excluded |
+| `f16-stager-floor` | 12-18 04:35 | Can the boot fill keep its value without the first request's 64 starved promotions? Three images (F11's base, F15, and F15 whose fill stops at a free-slot floor), 12 boots in blocks of `base seed floor floor seed base`, plus a five-boot sweep of the floor's value on a fourth image | `SUMMARY.txt`, `analyze-f16.py`, `sweep-floor.sh`; verdict in `IMPLEMENTATION.md`; 600 MiB of fill and zero starvation are shown not to coexist |
 
 ## Writing a new phase
 
