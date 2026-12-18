@@ -324,8 +324,8 @@ number through the resident set the boot left rather than through room it holds.
 the same where the budget is spent: its fill leaves 64 free slots, the first decode step promotes 64
 and spends them, the second proposes 64 that all starve, and that is F15's 64.
 
-**The floor's window ends with the turnover reserve, not with the boot**, and the reserve's mean is
-not quick enough to be the reason: `turn_now` is `max(turnover_floor 32, round(3 * demand_mean))` up
+**The floor's window ends when the turnover reserve outgrows it**, and the reserve's mean is not
+quick enough to be the reason: `turn_now` is `max(turnover_floor 32, round(3 * demand_mean))` up
 to `n_turn` 160, or 160 while a starved promotion is recent, and `demand_mean` is an EWMA with a
 64-step time constant, so one request's 40 steps at the full move budget only take it to ~30
 (`turn_now` ~90, the floor still binding by six slots). What ends the window is the 512-step boost a

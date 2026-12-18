@@ -41,11 +41,12 @@ number through the resident set the boot left rather than through the room it ho
 shows the same at the budget: its fill leaves 64 free slots, the first decode step promotes 64 and
 spends them, and the second proposes 64 that all starve, which is F15's 64.
 
-The floor's window ends with the turnover reserve, not with the boot: `turn_now` is
-`max(turnover_floor 32, round(3 * demand_mean))` up to `n_turn` 160, or 160 while a starved
-promotion is recent (`turn_boost_` = 512 steps, `mover.cpp:1597`), and `demand_mean` is an EWMA
-with a 64-step time constant (`kTurnMean`), so one request's 40 steps at the full 64-move budget
-only take it to ~30 (`turn_now` ~90), which would still leave the floor the binding term by six.
+The floor's window ends when the turnover reserve outgrows it, and the reserve's mean is not quick
+enough to be the reason: `turn_now` is `max(turnover_floor 32, round(3 * demand_mean))` up to
+`n_turn` 160, or 160 while a starved promotion is recent (`turn_boost_` = 512 steps,
+`mover.cpp:1597`), and `demand_mean` is an EWMA with a 64-step time constant (`kTurnMean`), so one
+request's 40 steps at the full 64-move budget only take it to ~30 (`turn_now` ~90), which would
+still leave the floor the binding term by six.
 What ends the window is the boost a starvation sets, and that is why the fill after the prefill is
 the same in the three arms (497.8 MiB of H2D in F15's arm, 497.1 in F16's, 500.9 with the floor
 spent): `n_work + turn_now` is then 192 slots, above the 128 the floor asks for, and the floor is
@@ -139,9 +140,9 @@ Medians of four boots, `[min-max]`:
   floor  56 [54-57]          11474 [11467-11863]    1692.5           4455 [4444-4617] 4443 [4432-4602]
   yield  60 [55-60]          11557 [11352-11621]    1699.5           4477 [4425-4497] 4471 [4411-4491]
 
-  A median of four boots whose two middle boots are one apart falls on a half, and is shown as one
-  (`434.5`, `368.5`, `1780.5`, ...) rather than rounded: `analyze-f17.py` prints the same counts as
-  Python's `round` does, which at a half rounds to even.
+  A median of four boots whose two middle readings are one apart falls on a half, and is shown as
+  a half (`434.5`, `368.5`, `1780.5`, ...): `analyze-f17.py` rounds to two decimals, so no figure
+  here is moved off the runs by rounding.
 
   The first request: 0 in `yield` and `floor`, 64 in every `seed` boot, 0 in `base`. The bands do
   not touch.
@@ -161,10 +162,11 @@ THE MID-RUN IDLE FILL, WHERE THE FLOOR WOULD SHOW IF IT STILL BIT
   yield  500.9 [491.8-502.4]       517.6 / 704.8                          335
 
   An idle fill happens after the prefill, when the arena has lent the loan back. `floor`'s and
-  `seed`'s are the same to 0.7 MiB: the floor is not holding 128 slots then, which is the whole
-  reason the yield has nothing to hand back. The flex figure before the prefill separates the arms
-  for a different reason -- F15's arm carries a `turn_boost` from its first request's 64 starvations
-  -- and is the number F16's record already quotes.
+  `seed`'s are the same to 0.7 MiB: the floor is not holding 128 slots by then -- the boost the
+  prefill's own starvations set has outgrown it -- so there is nothing left for a yield to hand back
+  after the step either. The flex figure before the prefill separates the arms for a different
+  reason -- F15's arm carries a `turn_boost` from its first request's 64 starvations -- and is the
+  number F16's record already quotes.
 
 HEALTH
 ------
@@ -188,7 +190,7 @@ EXCLUSIONS
 - `trace-f0` and `trace-f128` are two boots of `localhost/radiance:gfx1030-f16dbg`, a diagnostic
   build of F16's sweep tree (`0cab3ea1` plus `RADIANCE_F16_TRACE` lines): its floor is read from the
   environment and is additive on top of the reserve, not the `max()` this phase and F16 ship. Their
-  cells (prefill 17-18 starvations at floor 0, 39-40 at floor 128) are the same shape as the arms
+  cells (prefill 17 starvations at floor 0, 39 at 128) are the same shape as the arms
   here, and their value is the per-dispatch `free` figure `/stats` does not expose; they are quoted
   for that only.
 - `trace-f0` and `trace-f128` were each launched twice under the same name (driver lines 1-16), so
