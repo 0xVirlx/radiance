@@ -248,18 +248,21 @@ promotion's slot comes back only when the slot the same swap demoted finishes it
 to three dispatches later, so the reserve has to cover the burst, not the steady state.
 
 `MoverConfig::fill_floor` is that reserve: the fill stops where `max(n_work + turn_now, fill_floor)`
-free slots are (per class, and bounded by half the class's covered slots, so a class smaller than
-the floor still fills). It is a floor on the fill's room only -- the drain's target is still the
-working plus turnover reserve, so no resident is dropped to rebuild it -- and it is not added to
-the reserve once the demand raises that above it, which is why the mid-run idle fills are
-unchanged. `Engine::load_weights` sets it to `2 * RAD_PLACE_MOVES_PER_STEP`: two dispatches at the
-full move budget, which is what a request's first steps propose before the quarantine clears.
+free slots are (per class, and bounded by half the slots the fill can take -- `SlotPool::covered()`
+less the staging ring LayerStager owns and never frees, `Mover::fillable_slots`; a staging slot
+sits inside the class's target and is never in its free list, so counting the ring would bound the
+floor by room no fill can have -- so a class smaller than the floor still fills). It is a floor on
+the fill's room only -- the drain's target is still the working plus turnover reserve, so no
+resident is dropped to rebuild it -- and it is not added to the reserve once the demand raises that
+above it, which is why the mid-run idle fills are unchanged. `Engine::load_weights` sets it to
+`2 * RAD_PLACE_MOVES_PER_STEP`: two dispatches at the full move budget, which is what a request's
+first steps propose before the quarantine clears.
 
 **F16 measured it** (`bench/f16-stager-floor/`), three images in blocks of
 `base seed floor floor seed base`, four boots an arm, the same model and config as F15. On the
 first request of the process: `starved_slab` 0 in all four floor boots against 64 [64-64] in every
 seed boot and 0 in base, `h2d_mib` 411 [409-442] against seed's 383 [369-399] and base's 863
-[835-884], 269 promotions against 251 and 569, and 96.5% of its routed experts resident against
+[835-884], 269 promotions against 251 and 568.5, and 96.5% of its routed experts resident against
 96.5% and 95.8%. The boot fill reads 559 MiB [555-563] at `/stats` instead of 656 [649-661]: 97 MiB
 of it is now the room the burst lands in, and the request buys those experts back on its own
 routing, which is why its hit rate is F15's within the band.
@@ -267,18 +270,23 @@ routing, which is why its hit rate is F15's within the band.
 **The two targets cannot both hold, and the phase says which one it kept.** The fill and the
 reserve are the same slots, and every free slot the fill leaves is one promotion of the burst: the
 sweep in that directory (one image, `RADIANCE_F16_FLOOR` from the environment, five boots) reads
-fill 611 MiB with 32 starvations at a floor of 96 slots, 0 starvations at 128 (564 MiB), and F15's
-661 MiB with 64 at a floor that does not bite. 600 MiB of fill is therefore 32 starvations, and the
-phase ships zero starvation at 559 MiB.
+fill 611.33 MiB with 32 starvations at a floor of 96 slots, 0 starvations at 128 (564.42 MiB), and
+F15's 650.67 MiB with 64 at a floor that does not bite. 600 MiB of fill lies between the first two,
+in a gap the five boots do not sample: a straight line across it puts 600 MiB at about 24
+starvations, which is interpolation on two points, and the sweep's own loan moved 700.22-710.83 MiB
+besides. The phase ships zero starvation at 559 MiB.
 
-**What that costs is in the same directory, and the record has to carry it.** The 64 units the
-first request no longer starves for reappear in a mid-run 1320-token prefill: 56 [55-62] starved
-there, against F15's 24 [19-39] and base's 0. `arena_step` recalls the arena's loan for a step that
-size (the slab's flex usage drops to 15.16 MiB in every arm), so a promotion has nowhere to land,
-and the pool is 97 MiB deeper than F15's because the floor kept it there. Over the whole process
-that is still a reduction -- 56 [55-62] starved against F15's 88 [83-103] and base's 12.5 [12-31]
--- and the starvation has moved out of the first token's path into a step already 4.5 GiB of
-staging behind the link, which is a claim about where the cost is paid, not about who pays it.
+**What that costs is in the same directory, and the record has to carry it.** A mid-run 1320-token
+prefill starves 56 [55-62] here, against F15's 24 [19-39] and base's 0: 32 more on the median, and
+this change is the only difference between the arms. `arena_step` recalls the arena's loan for a
+step that size (the flex cap drops to 15.16 MiB in every arm), so a promotion has nowhere to land.
+Over the whole process that is still a reduction -- 56 [55-62] starved against F15's 88 [83-103]
+and base's 12.5 [12-31], which is F15's 64 in the first request less the 32 added here -- and the
+starvation has moved out of the first token's path into a step that stages 4471 MiB [4402-4556] of
+its own experts, 4.37 GiB behind the link. Whether the extra starvations are the first request's
+units coming back is not measured: the counters do not follow a unit across requests, and the one
+difference recorded at that instant is that the floor arm's lent pool has 44 MiB more free room
+(521.38 [515.31-528.95] against 477.43 [445.59-483.48] MiB).
 
 
 ## The pinned host pool, RLIMIT_MEMLOCK, and the one stall nobody measured
