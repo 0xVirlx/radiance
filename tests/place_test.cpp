@@ -2253,7 +2253,7 @@ struct LoanRig {
      * target and are never in the free list. */
     int         stage = 0;
 
-    explicit LoanRig(int n_expert = 8) : hf(n_expert) {}
+    explicit LoanRig(int n_expert = 8, int64_t vram_mib = 7) : hf(n_expert, vram_mib) {}
 
     int build() {
         HeatParams hp;
@@ -2676,6 +2676,34 @@ TEST(fill_room_bytes_is_the_fill_s_room_and_not_the_loans_headroom) {
  * figure counts slots the accounting before the floor did not. Engine::xflex_tick therefore gates a
  * growth on the smaller of the two (`std::min` in the code), so a low or bounded reserve cannot defer
  * a growth the older accounting made. */
+/* A pool smaller than the slab leaves free slots with nothing to promote, and room that stays
+ * positive for the life of the run. Engine::xflex_tick gates a growth step on this figure, so a fill
+ * that reports the reserve's slots as room would defer the loan's growth forever -- a stall, not a
+ * fill. Hence `promotable_slots`: the room is bounded by the units there are. */
+TEST(fill_room_bytes_is_zero_when_nothing_is_left_to_promote) {
+    LoanRig r(24, /*vram_mib=*/64);  /* every expert resident: the pinned pool starts empty */
+    CHECK_OK(r.build());
+    const size_t kc = (size_t)r.hf.plan.units[(size_t)r.hf.unit_of_expert(0)].slab_class;
+    const int64_t stride = r.hf.plan.classes[kc].stride;
+    REQUIRE_EQ((int)r.pooled(), 0);
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    /* The slab has slots and the working reserve leaves room in them ... */
+    CHECK(r.m.free_slots(kc) > (int64_t)1);
+    /* ... and the fill reports none of it, because there is no unit to put in it. */
+    CHECK_EQ((int)r.m.promotable_slots(kc), 0);
+    CHECK_EQ(r.m.fill_room_bytes(), (int64_t)0);
+
+    /* A rig whose pool has candidates reads them back, and the room never exceeds their bytes. */
+    LoanRig c(24);
+    CHECK_OK(c.build());
+    const size_t ck = (size_t)c.hf.plan.units[(size_t)c.hf.unit_of_expert(0)].slab_class;
+    const int64_t cstride = c.hf.plan.classes[ck].stride;
+    CHECK_EQ((int64_t)c.m.promotable_slots(ck), (int64_t)c.pooled());
+    CHECK_OK(c.m.set_loan(Mover::kLendKV, Loan::kAll));
+    CHECK(c.m.fill_room_bytes() > 0);
+    CHECK(c.m.fill_room_bytes() <= c.m.promotable_slots(ck) * cstride);
+}
+
 TEST(the_fill_s_room_follows_the_adaptive_reserve_not_the_configured_one) {
     LoanRig r(24);
     r.turnover = 4;
@@ -2693,8 +2721,20 @@ TEST(the_fill_s_room_follows_the_adaptive_reserve_not_the_configured_one) {
     CHECK_EQ(r.m.turnover_now(), (int64_t)1);                     /* the floor, not the configured 4 */
     CHECK_EQ(r.m.configured_turnover_bytes(), (int64_t)4 * stride);
     CHECK_EQ(r.m.free_slots(kc), (int64_t)2);   /* the working slots and the one turnover slot */
-    CHECK_EQ(r.m.fill_room_bytes(), (int64_t)0);                  /* the fill is done here ... */
-    CHECK_EQ(r.m.turnover_now() * stride, (int64_t)1 * stride);   /* ... and the reserve is not room */
+    CHECK_EQ(r.m.fill_room_bytes(), (int64_t)0);                  /* the fill is done here */
+
+    /* Room the fill has not taken yet: the loan grows and the slots arrive free. What the fill
+     * reports is `free - n_work - turn_now`, and with `turn_now` at its floor of one that is three
+     * slots more than the configured four would leave -- the exact figure, not just a nonzero one,
+     * because a subtraction of `n_turn` would read three slots low. */
+    const int64_t settle_free = r.m.free_slots(kc);               /* n_work + turn_now */
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll / 2));
+    for (int k = 0; k < 4; ++k) CHECK_OK(r.dispatch());
+    const int64_t half_free = r.m.free_slots(kc);
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    CHECK(r.m.free_slots(kc) > half_free);
+    CHECK_EQ(r.m.fill_room_bytes(), (r.m.free_slots(kc) - settle_free) * stride);
+    CHECK(r.m.fill_room_bytes() != (r.m.free_slots(kc) - settle_free - 3) * stride);
 }
 
 namespace {

@@ -233,9 +233,11 @@ public:
      * ranked by a seed above every unseeded candidate (a seed is positive, an unseeded heat zero),
      * so the profile's experts are taken first. It does not certify that every candidate has a
      * share -- a sparse profile leaves its own tail on ties, which is what such a profile says about
-     * those experts -- and it says nothing about a class the profile never names: that class fills
-     * on ties after the seeded ones. What bounds that cost is MoverConfig::fill_floor, which leaves a
-     * request's first burst its slots whatever the ranking says (F16), not this flag. */
+     * those experts -- and it says nothing about a class the profile never names: Mover::fill sorts
+     * within one class only, so a seed in another class does not order that fill at all and a class
+     * whose candidates are all unseeded is filled on ties. What bounds that cost is
+     * MoverConfig::fill_floor, which leaves a request's first burst its slots whatever the ranking
+     * says (F16), not this flag. */
     bool seeded() const { return seeded_; }
     /* Every unit init() wrote a share into, whether or not a fill can act on it. */
     int32_t seeded_units() const { return n_seeded_; }

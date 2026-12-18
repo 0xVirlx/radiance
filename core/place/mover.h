@@ -642,25 +642,46 @@ public:
     int64_t fillable_slots(size_t klass) const {
         return klass < pools_.size() ? fillable_slots(pools_[klass]) : 0;
     }
+    /* The units of a class the fill could still promote, as the mover's own table says: pooled,
+     * movable, and not in flight. Not the heat engine's `busy` -- the mover does not keep it -- so a
+     * batch a swap is already carrying reads as candidates until its copies land, which overstates
+     * the count by at most one move budget. Rank thread or the stepper with the ranks parked, like
+     * every other reader of `unit_`. */
+    int64_t promotable_slots(size_t klass) const {
+        if (!plan_) return 0;
+        int64_t n = 0;
+        for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
+            const UnitState& us = unit_[(size_t)u];
+            if (us.klass != (int32_t)klass) continue;
+            if (us.tier != Tier::HostPinned || us.pool_slot < 0) continue;
+            if (!plan_->units[(size_t)u].movable) continue;
+            if (unit_in_flight(u)) continue;
+            ++n;
+        }
+        return n;
+    }
     /* The bytes the fill would still take, over the classes that lend: the free slots past the
-     * working reserve, the turnover slots and the class's fill floor, in the same expression
-     * balance() fills by. A decision that asks whether a loan is still filling counts these; the
-     * floors and reserves of different classes are not interchangeable, so the sum is of each
-     * class's own room and not of two global totals.
+     * working reserve, the turnover slots, the class's fill floor -- in the same expression
+     * balance() fills by -- and no more than the class has candidates for. A decision that asks
+     * whether a loan is still filling counts these; the floors and reserves of different classes are
+     * not interchangeable, so the sum is of each class's own room and not of two global totals.
      *
-     * It is an upper bound on what a fill would take (fill() also needs a lent slot and a pooled
-     * candidate, neither of which this counts), and it can sit above the loan's own unheld room past
-     * the configured turnover (`configured_turnover_bytes` when the adaptive reserve is at its
-     * floor): a pool smaller than the slab leaves slots free with nothing to fill them, and the
-     * adaptive reserve subtracts less than the configured one. Engine::xflex_tick therefore gates
-     * growth on the smaller of the two figures, so a floor or a low reserve cannot defer a growth
-     * the accounting before the floor made. Same callers as free_slots(). */
+     * All three bounds are needed. The free slots alone can sit above the loan's own unheld room
+     * past the configured turnover (`configured_turnover_bytes` when the adaptive reserve is at its
+     * floor, since that reserve subtracts less than the configured one). The candidates alone leave
+     * the reserve's slots in. And a pool smaller than the slab has free slots with nothing to fill
+     * them: without the candidate bound this figure stays positive for the life of the run, and
+     * Engine::xflex_tick, which gates a growth step on it, would never grow the loan again -- a
+     * stall, which is why the candidates are counted here and not left to the gate. Same callers as
+     * free_slots(). */
     int64_t fill_room_bytes() const {
         int64_t n = 0;
-        for (const ClassPools& cp : pools_) {
+        for (size_t c = 0; c < pools_.size(); ++c) {
+            const ClassPools& cp = pools_[c];
             if (cp.flex_ptr.empty()) continue;
-            const int64_t room = std::min(cp.slab.n_free() - cp.n_work - cp.turn_now,
-                                          cp.slab.n_free() - fill_floor_slots(cp));
+            const int64_t free_room = cp.slab.n_free();
+            const int64_t room = std::min({free_room - cp.n_work - cp.turn_now,
+                                           free_room - fill_floor_slots(cp), promotable_slots(c)});
             if (room > 0) n += room * cp.stride;
         }
         return n;
