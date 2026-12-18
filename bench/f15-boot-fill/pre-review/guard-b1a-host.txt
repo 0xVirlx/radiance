@@ -1,0 +1,25 @@
+Fri Dec 18 02:31:00 AM UTC 2026
+-- free -m
+               total        used        free      shared  buff/cache   available
+Mem:           64093       43117        8539        1553       17412       20975
+Swap:           8191        1833        6358
+-- loadavg
+7.47 8.09 12.16 2/2247 2504012
+-- swap
+NAME       TYPE      SIZE USED PRIO
+/dev/zram0 partition   8G 1.8G  100
+-- vmstat
+pswpin 43836
+pswpout 529561
+pgmajfault 306009
+-- vram_gib 15.46
+-- junc 60.0C
+Fri Dec 18 02:31:13 AM UTC 2026
+-- free -m
+               total        used        free      shared  buff/cache   available
+Mem:           64093       43677        7973        1579       17441       20415
+Swap:           8191        1833        6358
+-- vmstat
+pswpin 43838
+pswpout 529561
+pgmajfault 306013

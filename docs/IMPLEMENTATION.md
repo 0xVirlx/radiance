@@ -177,13 +177,60 @@ lowers the floor, so the guard returns only while no step has run at all: the wi
 not a proof of it, and it says nothing about a short step that follows a long one, which is what
 the two-second hold is for.
 
-The cost of that window is not measured in isolation here. The first build of this change did not
-have the guard: it starved 344 and 272 slab slots (against 121 and 115 with it, and 64-137 for the
-base image) and paid 1064 and 1070 MiB on `ctrl.B`, the first measured request (866 and 867 with
-the guard, 858 and 882 base). But that build differs from the guarded one in more than the guard,
-and `ctrl.B` follows two warmup requests, so those numbers bound the effect rather than measure
-it. What the base image shows is that the burst is paid by the request when nothing else pays it,
-and the stager's counter is the observable to watch when the guard is changed.
+## The boot fill: a seeded ranking, and what it is worth
+
+A run that was given `--expert-profile` does have routing evidence before its first step, and it is
+cross-boot evidence from disk rather than a guess: the same `radiance-expert-stats/1` file the
+planner already warm-starts from. `HeatEngine::init` now seeds every expert's heat from its share
+when `HeatParams::seed_profile` is set -- one capped dispatch's credit per share
+(`share * credit_cap`), so the seed sits on `observe()`'s own scale. Decay at the shipped 0.985 has
+a half-life of 46 dispatches, so the profile's vote is spent over tens of dispatches, not the first
+few: it is a warm start, not a prior, and a seeded expert that is then routed consistently is
+outweighed within a few dozen dispatches. A share above 1.0 is refused rather than seeded (a share
+is a fraction of its layer's selections; the loader divides counts into shares without checking
+their sum, and a wrapped sum would put one expert above every unit in the model). `Engine::
+heat_seeded_` records that every rank that can move a unit was seeded, and only then does
+`arena_tick`'s guard become `if (idle && arena_floor_ns_ == 0 && !heat_seeded_) return;`. Without
+the flag nothing is seeded, `heat_seeded_` stays false and the guard is byte for byte F11's; a
+container's own prefill-heavy profile is never enough to seed. Seeded heat is read wherever a heat
+is read -- the fill's order, the hot cache's admission bar, the swap guards, demotion victims and
+pool donors -- because it is the same ranking the engine would have reached from routing, earlier.
+
+**F15 measured it** (`bench/f15-boot-fill/`), three images interleaved in blocks of
+`base seed guard guard seed base`, four boots an arm, Qwen4-35B-A3B IQ4R-V4 at 16 GB. `base` is
+F11's image, `seed` is the change, and `guard` is a third image built for the phase only: the guard
+dropped and the ranking left cold, i.e. F11's unguarded build without its other differences. The
+fill lands between `start()` and `/health`, so it is already paid at the first `/stats`: 652-676 MiB
+and 431-447 promotions with `dispatches` still 0 in every seed and guard boot, 0 and 0 in every
+base boot. The first request of the process (56-token prompt, `max_tokens: 64`) then reads:
+
+| arm | boot fill MiB | its H2D MiB | its streamed MiB | its routed experts resident | `starved_slab` |
+|---|---|---|---|---|---|
+| base  | 0           | 863-940 | 1907-2339 | 94.9-95.9% | 0        |
+| seed  | 652-676     | 375-446 | 1572-1938 | 95.8-96.6% | 64       |
+| guard | 651-666     | 577-679 | 2037-2389 | 94.8-95.5% | 95-97    |
+
+H2D, promotions and starvation separate the three arms with no overlap; streamed MiB and hit rate
+overlap at the boundary (seed's worst boot against base's best), so they say "no worse than base,
+never as bad as a cold fill". The ranking is what pays: `guard` spends the same fill bytes on the
+same number of promotions and comes out *below* base's hit rate, while `seed` spends them on the
+experts the request routes to -- which is why its own H2D is 490 MiB smaller and it promotes 245-294
+units instead of 568-619. The cold fill pays again in churn: 778-879 swaps proposed over a boot
+against the seed's 591-728 and base's 530-636, and 2068 promotions against 1716 and 1767.
+
+**It is not a large whole-process saving, and the record should not call it one.** Cumulative H2D
+at exit is 11844 MiB median for base, 11552 for seed (-2.5%) and 12661 for a cold fill (+6.9%): 650
+of the seed's 11552 MiB cross before the first request instead of inside it, which is the point, and
+the request's own 490 MiB is where the saving is. A first-request TTFT claim is not available: the
+base image's own median reads 226 ms in the pre-review suite and 438 ms in the final one, and
+stalls above 600 ms appear in all three arms and in every image (the largest is base's 7913 ms),
+which is F11's unexplained flat-trace stall again.
+
+**The cost is the one the guard was protecting against, reduced but not removed.** The fill still
+takes slots the prefill stager wants: `starved_slab` on the first request is 64 in every seed boot
+and 95-97 in guard against base's 0, and 91.5 against 17 over a whole run. The seed does not change
+*how much* the fill starves the stager, only *which* experts the starving slots hold.
+
 
 ## The pinned host pool, RLIMIT_MEMLOCK, and the one stall nobody measured
 

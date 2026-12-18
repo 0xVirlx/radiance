@@ -1,0 +1,192 @@
+F15 boot fill: a seeded ranking makes the window before the first token worth filling
+=====================================================================================
+
+VERDICT
+-------
+With `--expert-profile` loaded, the idle fill before the first step is now ranked, and the window
+between `start()` and the first token is no longer dead time. The engine copies 652-676 MiB into
+the slab before any request arrives (four boots; `base` copies 0), and the first request of the
+process pays 375-446 MiB of H2D instead of 863-940, promotes 245-294 units instead of 568-619, and
+finds 95.8-96.6% of its routed experts already resident against base's 94.9-95.9%.
+
+The ranking is what pays, not the guard's removal. A third arm with the guard dropped and the
+ranking left cold (`guard`) fills the same 651-666 MiB in the same 430-440 promotions and is worse
+than base on the counters that matter: first-request H2D 577-679 MiB, streamed 2037-2389 MiB against
+seed's 1572-1938, and the least hit rate of the three arms (94.8-95.5%). A blind fill spends the same
+link bytes on the wrong experts.
+
+Over a whole boot the seed is a small net saving: cumulative H2D 11844 MiB median for base against
+11552 for seed (-292 MiB, -2.5%) and 12661 for a cold fill (+817). The bulk of what the seed changes
+is *when* the bytes cross: 650 of the 11552 MiB happen before the first request instead of inside
+it. A cold fill also costs 300 more promotions over a boot (2068 against 1716) and 117 more than
+base, because it fills on experts the run then swaps back out.
+
+The cost F11's guard was protecting against is not removed, only reduced and bounded:
+`starved_slab` on the first request is 0 in base, 64 in every seed boot and 95-97 in guard, and 17
+against 91.5 over a whole run. The seed does not touch starvation; it decides which experts the
+starving slots hold. TTFT is not resolved by this phase and is not claimed -- both suites' stalls
+land in every arm and one of them in the base image; see "TTFT is not the verdict".
+
+Without `--expert-profile` nothing is seeded, `heat_seeded_` stays false and `arena_tick` keeps the
+guard F11 shipped, so a container's own prefill-heavy profile is never enough to seed and every run
+without the flag is unchanged. `HeatParams::seed_profile` is the only new switch, and
+`HeatEngine::init` is the only place that reads it.
+
+WHY THE FILL LANDS WHERE IT DOES
+--------------------------------
+`Engine::arena_tick(now, idle=true)` used to return before lending anything while
+`arena_floor_ns_ == 0`, its proxy for "no routing evidence". It now returns only while that AND the
+ranking is cold (`!heat_seeded_`, decided at the end of the load from every rank that can move a
+unit). The fill is issued from the idle loop between `start()` and the HTTP server's `/health`, so
+it is already paid when the first `/stats` is read: `stats_at_ready.h2d_mib` 652-676 with
+`dispatches_at_ready` 0 in all four seed boots, 0 and 0 in all four base and all four guard boots.
+The 3 s sampled after `/health` is empty in every arm (`boot.idle` H2D 0). The number this file
+quotes as "the boot fill" is therefore `stats_at_ready`, not the JSON's `boot_fill` key, which is
+the idle window's own delta (0 by construction).
+
+The seed is `share * HeatParams::credit_cap`, i.e. one capped dispatch's credit, the unit
+`observe()` credits in -- see `heat.h`. The log line
+`heat engine: warm start from the profile: 9114 experts seeded, hottest heat 52.1` is in every seed
+boot's `*-sysinfo.txt`, which puts the hottest share at 0.102 of its layer's decode selections.
+
+WHAT WAS RUN (images, script, config)
+-------------------------------------
+  base    localhost/radiance:gfx1030-f11-p2  image cb729a79aa46, label revision `f11-p2v2`
+          (F11's shipped build: the guard, no seeding)
+  seed    localhost/radiance:gfx1030-f15     label revision `efccbe71`
+          (branch `f15-boot-fill`: the seed and the guard relaxed -- the change)
+  guard   localhost/radiance:gfx1030-f15g    label revision `5271d5f5`
+          (branch `f15-guard-only2`: the guard dropped, the ranking cold -- not for merge)
+  image IDs per arm: `<run>-image-labels.json.gz`; the revision is also in `<run>-sysinfo.txt`.
+
+  script   bench-f15.py    F11's script, the scenario list replaced: one `boot` cell per process
+                            (first request after 3 s of idle, no warmup before it) and two
+                            `one1` cells (a 1298-token prefill at `max_tokens: 1`, 3 s of idle,
+                            then the short request), plus per-request `starved_slab`,
+                            `dispatches`, `routed`, `routed_res` deltas and the counters at
+                            ready and at exit
+  driver   drive-f15.sh    blocks of `base seed guard guard seed base`, 2 blocks, one container at
+                           a time, 30 s cooldown: 12 boots, 4 per image, every arm at every
+                           position of its block
+  run      run-f15.sh      one boot: watchdog armed before the first request, desktop VRAM read
+                           before the arm, `/health` gate, `bench-f15.py`, stop, dmesg tail
+  config   config.yaml     F11's config, byte for byte (`diff` empty): `expert_tiered`,
+                           host pool 20480 MiB, `expert-profile: /bench/qwen4-df2.eprof`,
+                           `expert-pin-top 0.35`
+  fit      analyze-f15.py  the tables below, from the run JSONs; `--json` for the same numbers
+
+The images were rebuilt after a review of the change found two defects (a `heat_seeded_` that was an
+OR over ranks, and no upper bound on a profile share before it is multiplied into a heat). The first
+suite's artifacts are kept in `pre-review/` and are excluded from every number here; they are
+`ad049efa`'s, and the reading is that the same arms reproduce (boot fill 649-660 MiB there, 651-676
+here).
+
+THE BOOT CELL, 4 BOOTS AN ARM (`<run>-results.json.gz`)
+----------------------------------------------------
+  run      fill MiB  promos  B.h2d  B.stream  B.promo  B.starved  hit %   TTFT ms (client/server)
+  base-b1a      0.0       0    940      2339      619        0     94.93    570.8 / 570.4
+  base-b1b      0.0       0    863      1926      568        0     95.83    435.8 / 435.2
+  base-b2a      0.0       0    872      1972      574        0     95.73    298.0 / 297.6
+  base-b2b      0.0       0    863      1907      568        0     95.87    440.0 / 439.6
+  seed-b1a    676.4     447    446      1938      294       64     95.80    176.6 / 176.1
+  seed-b1b    658.2     435    404      1671      265       64     96.38    172.1 / 171.8
+  seed-b2a    652.2     431    381      1581      252       64     96.58   1176.6 / 1176.3
+  seed-b2b    652.2     431    375      1572      245       64     96.56    299.1 / 298.8
+  guard-b1a   665.8     440    679      2389      442       97     94.83    284.7 / 283.8
+  guard-b1b   662.8     438    658      2314      428       96     94.99    300.5 / 300.1
+  guard-b2a   650.7     430    604      2126      394       96     95.40    165.8 / 165.5
+  guard-b2b   650.7     430    577      2037      374       95     95.54    833.4 / 833.0
+
+  fill      `stats_at_ready.h2d_mib` (dispatches 0 in all 12); promos likewise at ready.
+  B.*       the first request of the process, a 56-token prompt with `max_tokens: 64`: its own
+            `/stats` deltas, `hit % = routed_res / routed`.
+  TTFT      client SSE first chunk and the server's own `ttft_ms`; they agree to 0.6 ms in all 12.
+
+H2D, promotions and starvation do not overlap across the three arms. Streamed MiB and hit rate do
+overlap at the boundary: seed's worst boot (1938 MiB, 95.80%) meets base's best (1907, 95.87%), so
+those two counters say "the seed's residency is at least as good as base's and never worse than a
+cold fill's", not "strictly better in every boot".
+
+THE WHOLE PROCESS, CUMULATIVE `/stats` AT EXIT
+----------------------------------------------
+Medians of 4 boots, `[min-max]` (`<run>-results.json.gz`, keys `h2d_mib` etc. of `stats_at_end`), and
+the engine's own exit line (`<run>-server.log.gz`):
+
+  arm    H2D MiB               stream MiB          staged MiB           promotions
+  base   11844 [11648-13078]   10896 [10436-13104]  9171 [9017-10176]   1767 [1739-1918]
+  seed   11552 [11293-12540]   10805 [9693-12466]   8959 [8840-9769]    1716 [1616-1831]
+  guard  12661 [12335-13018]   11359 [10364-11874]  9541 [9308-9849]    2068 [1976-2107]
+
+  starved_slab over the run: 17 [12-62] base, 91.5 [75-98] seed, 96 [95-97] guard.
+  swaps proposed / demotions from the exit banner: base 530-636 / 1436-1595,
+  seed 591-728 / 1313-1512, guard 778-879 / 1674-1797.
+
+So the seed is not F11's "the work moves, it is not removed" exactly: 650 MiB move earlier and the
+boot's total is 292 MiB smaller, because the request's own burst is smaller. What it is *not* is a
+2.5%-of-H2D win worth a phase on its own; the win is the first request's 490 MiB and 274 promotions,
+and the cold-fill arm is what says those came from the ranking.
+
+TTFT IS NOT THE VERDICT
+-----------------------
+The arms do not separate on TTFT and the rig does not hold still enough to try: the base image's own
+first-request median reads 226 ms in the pre-review suite (195-343) and 438 ms here (298-571), with
+no change to that image. Stalls above 600 ms land in every arm and in every image -- seed-b2a
+1176.6 ms, guard-b2b 833.4 ms, base-b2b 7913.2 ms on `one1#2.A` (a 1320-token prefill, the largest
+single cell in the phase), `pre-review/seed-b1a` 2965.9 ms -- so this phase has nothing to say about
+which arm stalls or why, and the flat-`/stats` trace of each of them is the signature F11 could not
+explain either (`dispatches` unmoved for seconds after admission). Every stall is kept in every
+statistic above and none is excluded. Host load during the twelve boots read 3.22-7.69 on 20
+threads (`<run>-host.txt`), and `pswpout` was unchanged across every boot (529561 before and after
+the ones checked), so nothing here points at this process's memory either.
+
+THE MID-RUN CELLS (`one1`, two per boot, eight per arm)
+-------------------------------------------------------
+`one1`: prefill 1298 tokens at `max_tokens: 1`, 3 s of idle, then the short request -- F11's cell,
+which this phase does not touch. Its idle fill and its B are bimodal in all three arms: the fill is
+a single shot per floor drop and when the slab has no free slot at that tick the next request pays
+the burst (F11 measured 759 -> 36 MiB on this cell; here some boots pay 5.0 GiB).
+
+  cell     arm   idle fill MiB (med)  idle promos (med)  B.h2d MiB (med [min-max])
+  one1     base  691                 520                2458 [221-5175]
+  one1     seed  498                 366                2372 [210-4951]
+  one1     guard 645                 490                2529 [244-5057]
+  one1#2   base  524                 410                2402 [73-5195]
+  one1#2   seed  552                 428                2324 [18-4995]
+  one1#2   guard 634                 483                2426 [41-4986]
+
+The spread inside one arm is larger than the spread between arms, so this cell says only that the
+change leaves the mid-run fill as it was; it cannot be used to compare arms and is not.
+
+HEALTH
+------
+- One warning per server log, identical in all 12: the `mlock2` line for the 21.78 GiB pinned range
+  (`<run>-server.log.gz` line 54 in every one). No `E ` lines at all.
+- No GPU fault of any kind: `grep -ilE "ring .*timeout|GPU reset|VM_L2|kfd.*(fault|reset)"` over all
+  12 `*-dmesg-tail.log.gz` matches nothing. `WATCHDOG_ABORT` never appeared; the watchdog was armed
+  before the first request in every boot.
+- Peak junction 65-97 °C (`<run>-peak-temp.txt`). The desktop's VRAM was read before every arm, as
+  the driver requires, and is in the driver log: 0.74-1.37 GiB across the twelve, reading higher
+  later in the suite. What that reading cannot say is why, and the phase does not interpret it; the
+  container's own VRAM is in `<run>-host.txt`.
+
+EXCLUSIONS
+----------
+`pre-review/` holds the first suite (12 boots) and its three smoke boots, run on the pre-review
+builds (`ad049efa` / `341a9efb`) minutes before the review's two fixes. They are excluded from every
+statistic above and kept only as the stability check quoted above and as the second TTFT reading.
+`f15-driver.log` carries both suites' lines.
+
+REPLAY
+------
+  podman run -d --name radiance-f15 ... \
+    --security-opt seccomp="$PWD/bench/seccomp-radiance.json" \
+    -v "$PWD/bench":/bench:ro -v /home/vicio/models/radiance/qwen4-35b-a3b-iq4r-v4-df2:/models:ro \
+    localhost/radiance:gfx1030-f15 --config /bench/f15-boot-fill/config.yaml
+  ./drive-f15.sh localhost/radiance:gfx1030-f11-p2 localhost/radiance:gfx1030-f15 \
+                 localhost/radiance:gfx1030-f15g 2 30
+  python3 analyze-f15.py
+
+  Built here from `git archive <rev> | podman build --build-arg GPU_TARGETS=gfx1030
+  --build-arg REVISION=<rev>`: gfx1030-f15 from efccbe71, gfx1030-f15g from 5271d5f5 -- the second
+  with `--build-arg TEST_EXCLUDE=tokenizer_perf_test`, whose CPU budget the builder misses under
+  parallel load (it passed in the build that produced f15).

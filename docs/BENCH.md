@@ -105,6 +105,7 @@ Times are the host's local clock (CET), as the mtimes of the files each phase wr
 | `f8-pair2` | 12-17 23:41 | main vs `base-r1`, six balanced AB/BA pairs, watchdog on | `SUMMARY.txt` |
 | `f11-arena-idle` | 12-18 00:39 | The activation arena's loan and idle fill, nine runs over two builds and a base image | `SUMMARY.txt`; `base-gate` excluded, see above |
 | `f14-memlock` | 12-18 02:09 | Does the 21.78 GiB host pool the engine could not `mlock2` move to swap across F11's idle cell? Boot B only, no root | `SUMMARY.txt`; verdict in `IMPLEMENTATION.md` |
+| `f15-boot-fill` | 12-18 03:29 | Is the window between `start()` and the first token worth filling with a ranking seeded from `--expert-profile`? Three images (base, seed, and the guard dropped with a cold ranking), 12 boots in blocks of `base seed guard guard seed base` | `SUMMARY.txt`, `analyze-f15.py`; verdict in `IMPLEMENTATION.md`; `pre-review/` is the same suite on the pre-review builds, excluded |
 
 ## Writing a new phase
 
