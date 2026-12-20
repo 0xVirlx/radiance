@@ -1,8 +1,24 @@
 # radiance
 
 > [!NOTE]
-> **Fork notice:** This repository (`opengfx1030/radiance`) is an AMD RDNA2 (`gfx1030` / `libgfx1030`) fork of **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)** (Codeberg).
-> View all changes over upstream in [`compare/upstream...main`](https://github.com/opengfx1030/radiance/compare/upstream...main).
+> **RDNA2 fork — [`0xVirlx/radiance`](https://github.com/0xVirlx/radiance).** This is a public fork of
+> **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)** (Codeberg) that adds a
+> full production kernel backend for AMD RDNA2 (`gfx1030`–`gfx1036`, `gfx10-3-generic`) — RX 6000
+> series and Radeon Pro V620 — alongside upstream's RDNA4, RDNA3/3.5, Vega 20, CDNA1 and CPU
+> backends. Everything the fork changes over upstream (`147` commits; `libgfx1030/` alone is 163
+> files, ~131k lines of C++20/HIP, 106 `.hip` kernel units) is in
+> [`compare/upstream...main`](https://github.com/0xVirlx/radiance/compare/upstream...main); kernel
+> design, resource audits and benchmarks are in [`libgfx1030/README.md`](libgfx1030/README.md).
+>
+> Validated on **4× AMD Radeon Pro V620** (`gfx1030`, 32 GiB): wave32 16×16×16 matrix emulation for
+> i8/f16/bf16 (RDNA2 has no WMMA, dot2-bf16 or hardware FP8), software E4M3, rotated low-bit KV cache
+> (`i4r`/`i6r`), PCIe P2P and host-mailbox multi-GPU collectives, TP1–TP4, serving
+> Qwen3.8-Flash-Next IQR-V4 at ~140–167 tok/s single-stream decode and ~4,500 tok/s cold prefill,
+> with KL-divergence gates against the host reference oracle.
+>
+> Build from this fork (`./build.sh` builds `libgfx1030` automatically when a `gfx103x` card is
+> attached; the upstream Docker image does not bundle it):
+> `git clone https://github.com/0xVirlx/radiance.git && cd radiance && ./build.sh`.
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
 
@@ -11,7 +27,7 @@ Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completio
 **Hardware support:**
 - **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d` and `plugin/glm` (EXL3-V3 plugins are maintained out of tree).
 - **AMD RDNA3** (`gfx110x`, `gfx11-generic`): `libr3d`.
-- **AMD RDNA2** (`gfx1030`..`gfx1036`, `gfx10-3-generic`): `libgfx1030` (full fork backend, takes priority over upstream `libr2d` wave32 VALU).
+- **AMD RDNA2** (`gfx1030`..`gfx1036`, `gfx10-3-generic`): [`libgfx1030`](libgfx1030/README.md) (full fork backend, takes priority over upstream `libr2d` wave32 VALU).
 - **AMD RDNA3.5** (Strix Halo `gfx1151`, `gfx1152`): `libhalo` (WMMA), with `libr3d` behind it.
 - **AMD Vega 20** (`gfx906`, Instinct MI50/MI60, Radeon VII): `libv20`, built with `-DRAD_GPU_TARGETS=gfx906`.
 - **AMD CDNA1** (`gfx908`, Instinct MI100): `libcdna`, built with `-DRAD_GPU_TARGETS=gfx908`.
@@ -52,7 +68,7 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
 Requires Linux, git, CMake 3.21+, Ninja, and C++20 (tested with the `clang` shipped in ROCm 10.1; ROCm 7.2 is also supported; set `ROCM_PATH` if not `/opt/rocm`).
 
 ```sh
-git clone https://codeberg.org/StillDeadcode/radiance.git && cd radiance
+git clone https://github.com/0xVirlx/radiance.git && cd radiance
 ./build.sh                                                 # build for attached GPUs + fast tests
 ./build.sh --no-hip                                        # host CPU backend only
 cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'   # cross-compile for specific targets
